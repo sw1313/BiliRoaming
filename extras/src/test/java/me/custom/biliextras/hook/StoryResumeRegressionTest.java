@@ -1198,6 +1198,7 @@ public final class StoryResumeRegressionTest {
 
     @Test public void missedCoverNotificationRequiresARealFirstFrameForTheCurrentNativeItem() throws Exception {
         com.bilibili.video.story.player.StoryPagerPlayer player = pausedPlayer(4);
+        player.story.playing = player.adapter.current;
         player.adapter.holder = new com.bilibili.video.story.StoryVideoAdapter.Holder();
         player.adapter.h = player.adapter.current;
         player.story.renderRoot = new com.bilibili.video.story.StoryVideoAdapter.RenderNode(player.adapter.holder.controller);
@@ -1207,14 +1208,14 @@ public final class StoryResumeRegressionTest {
         player.story.handler.hasCurrentMedia = true;
         assertEquals(true, call("restoreCurrentHolderRenderNotification", player));
         assertEquals(1, player.adapter.holder.controller.renderCalls);
-        assertTrue(player.adapter.coverHidden);
-        player.adapter.coverHidden = true;
+        assertTrue(player.adapter.d1(0));
         assertEquals(false, call("restoreCurrentHolderRenderNotification", player));
         assertEquals(1, player.adapter.holder.controller.renderCalls);
     }
 
     @Test public void wrongHolderOrHiddenTabCannotReceiveTheRenderNotification() throws Exception {
         com.bilibili.video.story.player.StoryPagerPlayer player = pausedPlayer(4);
+        player.story.playing = player.adapter.current;
         player.adapter.holder = new com.bilibili.video.story.StoryVideoAdapter.Holder();
         player.story.b1 = true;
         player.story.handler.hasCurrentMedia = true;
@@ -1228,15 +1229,39 @@ public final class StoryResumeRegressionTest {
 
     @Test public void aRealFrameStillRequiresTheCurrentCardToBeStartedBeforeHidingItsCover() throws Exception {
         com.bilibili.video.story.player.StoryPagerPlayer player = pausedPlayer(4);
+        player.story.playing = player.adapter.current;
         player.adapter.holder = new com.bilibili.video.story.StoryVideoAdapter.Holder();
         player.story.renderRoot = new com.bilibili.video.story.StoryVideoAdapter.RenderNode(player.adapter.holder.controller);
         player.story.b1 = true;
         player.story.handler.hasCurrentMedia = true;
         assertEquals(false, call("restoreCurrentHolderRenderNotification", player));
-        assertFalse(player.adapter.coverHidden);
+        assertFalse(player.adapter.d1(0));
         player.adapter.h = player.adapter.current;
         assertEquals(true, call("restoreCurrentHolderRenderNotification", player));
-        assertTrue(player.adapter.coverHidden);
+        assertTrue(player.adapter.d1(0));
+    }
+
+    @Test public void lateEntryBindReleasesCoverOnlyForThePlayingPartWithoutRestartingIt() throws Exception {
+        com.bilibili.video.story.player.StoryPagerPlayer player = pausedPlayer(4);
+        state.setUpSpaceStoryPlayer(player);
+        player.adapter.holder = new com.bilibili.video.story.StoryVideoAdapter.Holder();
+        player.adapter.h = player.adapter.current;
+        player.story.renderRoot = new com.bilibili.video.story.StoryVideoAdapter.RenderNode(player.adapter.holder.controller);
+        player.story.b1 = true;
+        player.story.handler.hasCurrentMedia = true;
+        player.story.position = 4200;
+        Runnable check = (Runnable) call("createForegroundPlaybackRecoveryTask", player, 0);
+        player.story.playing = new StoryDetail("BVpaused", 99);
+        check.run();
+        assertFalse(player.adapter.d1(0));
+        player.story.playing = player.adapter.current;
+        check.run();
+        check.run();
+        assertTrue(player.adapter.d1(0));
+        assertEquals(1, player.adapter.holder.controller.renderCalls);
+        assertEquals(4200, player.story.position);
+        assertEquals(0, player.story.seekCalls);
+        assertEquals(0, player.playCalls);
     }
 
     private com.bilibili.video.story.player.StoryPagerPlayer armedPlayer() {

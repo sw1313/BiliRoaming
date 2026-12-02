@@ -2934,32 +2934,58 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         renderWindow === controllerWindow
     }.getOrDefault(false)
 
+    /** A RecyclerView bind can show the cover again after the native first-frame callback. */
+    private fun hookStoryCoverBind() {
+        val holderClass = runCatching { mClassLoader.loadClass("com.bilibili.video.story.s0") }.getOrNull() ?: return
+        holderClass.declaredMethods.firstOrNull { method ->
+            method.name == "G1" && method.parameterTypes.singleOrNull()?.name == "com.bilibili.video.story.StoryDetail"
+        }?.hookMethod { chain ->
+            val result = chain.proceed()
+            val item = chain.args.firstOrNull()
+            val pager = currentVisibleStoryPlayer()
+            if (item != null && pager != null && !activityPaused && !isInBackground) {
+                val index = pager.invokeIntGetter("D1") ?: -1
+                if (pager.storyItemAt(index) === item) mainHandler.post {
+                    if (currentVisibleStoryPlayer() === pager && pager.invokeIntGetter("D1") == index &&
+                        pager.storyItemAt(index) === item
+                    ) pager.restoreCurrentHolderRenderNotification()
+                }
+            }
+            result
+        }
+    }
+
     /** Replay a missed holder notification only after this native item has really rendered. */
     private fun Any.restoreCurrentHolderRenderNotification(): Boolean = runCatching {
         if (activityPaused || isInBackground || playerHostName() != visibleSessionHost() ||
-            readOfficialPagerStateQ() != 3 || !isRenderAttachedToCurrentHolder()
+            readOfficialPagerStateQ() != 3 || readOfficialPagerScrollState() != 0
         ) return@runCatching false
         val story = innerStoryPlayer() ?: return@runCatching false
         val state = story.invokeIntGetter("getState") ?: return@runCatching false
         if (state != 4 && state != 5) return@runCatching false
+        val adapter = getStoryVideoAdapter() ?: return@runCatching false
+        val index = invokeIntGetter("D1", "getIndex") ?: return@runCatching false
+        val isCoverHidden = adapter.javaClass.cachedStoryMethod("d1", Int::class.javaPrimitiveType!!)
+            ?: return@runCatching false
+        if (isCoverHidden.invoke(adapter, index) != false || !isRenderAttachedToCurrentHolder()) return@runCatching false
+        val cid = storyItemAt(index)?.invokeLongGetter("getCid") ?: return@runCatching false
+        val playing = story.javaClass.cachedStoryMethod("l")?.invoke(story)
+        if (cid <= 0 || playing?.invokeLongGetter("getCid") != cid) return@runCatching false
         val rendered = story.javaClass.declaredFields.firstOrNull {
             it.name == "b1" && it.type == Boolean::class.javaPrimitiveType
         }?.apply { isAccessible = true }?.getBoolean(story) ?: false
+        if (!rendered || !officialAdapterPlayingMarkerBlocksX2AtD1()) return@runCatching false
         val handler = story.javaClass.declaredFields.firstOrNull {
             it.type.name == "com.bilibili.video.story.player.StoryVideoPlayHandler"
         }?.apply { isAccessible = true }?.get(story) ?: return@runCatching false
-        val currentMedia = handler.javaClass.cachedStoryMethod("G")?.invoke(handler) == true
-        val adapter = getStoryVideoAdapter() ?: return@runCatching false
-        val index = invokeIntGetter("D1", "getIndex") ?: return@runCatching false
-        val coverHidden = adapter.javaClass.getMethod("d1", Int::class.javaPrimitiveType)
-            .invoke(adapter, index) == true
-        if (coverHidden) return@runCatching false
-        Log.trace { "StoryAutoNext: visible cover audit index=$index state=$state rendered=$rendered currentMedia=$currentMedia" }
-        if (!rendered || !currentMedia) return@runCatching false
-        if (!officialAdapterPlayingMarkerBlocksX2AtD1()) return@runCatching false
-        // Official StoryPlayer.b -> adapter.K1 -> holder.H1 hides the cover AND notifies its controller.
-        val notifyRender = adapter.javaClass.cachedStoryMethod("K1") ?: return@runCatching false
-        notifyRender.invoke(adapter)
+        if (handler.javaClass.cachedStoryMethod("G")?.invoke(handler) != true) return@runCatching false
+        // Notify the holder currently mapped to this page. K1 looks up the original playing row,
+        // which can be a different object after the entry response replaces the adapter rows.
+        val holder = adapter.javaClass.cachedStoryMethod("Y0", Int::class.javaPrimitiveType!!)
+            ?.invoke(adapter, index) ?: return@runCatching false
+        val notifyRender = holder.javaClass.cachedStoryMethod("H1") ?: return@runCatching false
+        notifyRender.invoke(holder)
+        if (isCoverHidden.invoke(adapter, index) != true) return@runCatching false
         Log.trace { "StoryAutoNext: restored rendered holder notification index=$index state=$state" }
         true
     }.getOrElse {
@@ -3144,6 +3170,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
                 !identitiesMatch(player.storyIdentityAt(index), identity)
             ) return@Runnable
             val position = if (player.shouldRetainPausedResume()) pausedResumePositionMs else -1L
+            player.restoreCurrentHolderRenderNotification()
             player.reloadUnpreparedPlayableItem(index, position)
         }
     }
@@ -3497,6 +3524,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         runCatching {
             Class.forName("com.bilibili.video.story.StoryVideoAdapter", false, mClassLoader)
         }.getOrNull()?.let { hookStoryVideoAdapterClass(it) }
+        hookStoryCoverBind()
         hookStoryHostCapture(playerClass)
         playerClass.hookMethod("setLooping", Boolean::class.javaPrimitiveType!!) { chain ->
             val requested = chain.args.firstOrNull() as? Boolean

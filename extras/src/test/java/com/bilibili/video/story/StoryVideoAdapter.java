@@ -1,13 +1,14 @@
 package com.bilibili.video.story;
 
 public class StoryVideoAdapter {
-    public boolean coverHidden;
     public Holder holder;
     public Holder Y0(int index) { return holder; }
-    public boolean d1(int index) { return coverHidden; }
-    public void K1() { if (holder != null) { coverHidden = true; holder.controller.onRender(); } }
+    public boolean d1(int index) { return holder == null || holder.coverHidden; }
+    public void K1() { if (holder != null) holder.H1(); }
     public static final class Holder {
         public final RenderNode controller = new RenderNode(null);
+        public boolean coverHidden;
+        public void H1() { coverHidden = true; controller.onRender(); }
         public int dataChanges;
         public RenderNode x1() { return controller; }
         public void N1(StoryDetail data) { controller.data = data; dataChanges++; }
