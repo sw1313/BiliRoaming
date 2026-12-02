@@ -26,9 +26,11 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     private val completingForegroundPager = ThreadLocal<Any>()
     private data class StoryFlick(
         val owner: Any, val index: Int, val item: Any?, val x: Float, val y: Float, val height: Int,
-        val consecutive: Boolean, var dragging: Boolean = false,
+        val consecutive: Boolean, val awaitingFirstRow: Boolean, var dragging: Boolean = false,
     )
     private var storyFlick: StoryFlick? = null
+    private data class PendingStorySwipe(val owner: Any, val index: Int, val item: Any?, val deadline: Long)
+    private var pendingStorySwipe: PendingStorySwipe? = null
     private var lastFlickOwnerId = 0
     private var lastFlickEnd = -1L
 
@@ -880,6 +882,30 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         fun player(host: Any): Any? = mainClass.declaredFields.firstOrNull {
             it.type.name == "com.bilibili.video.story.player.StoryPagerPlayer"
         }?.apply { isAccessible = true }?.get(host)
+        // The default recommendation loader returns small batches. Start its normal forward
+        // request with six cards left; the loader itself coalesces in-flight requests.
+        val loaderField = mainClass.declaredFields.firstOrNull {
+            it.type.name == "com.bilibili.video.story.StoryVideoLoader"
+        }?.apply { isAccessible = true }
+        val previousIndex = runCatching { mainClass.getDeclaredField("s").apply { isAccessible = true } }.getOrNull()
+        mainClass.declaredMethods.firstOrNull { it.name == "wr" &&
+            it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType)) }?.hookMethod { chain ->
+            val index = chain.args[0] as Int
+            val host = chain.thisObject
+            val pager = player(host)
+            if (!activityPaused && !isInBackground && pager != null && currentVisibleStoryPlayer() === pager &&
+                loaderField != null && loaderField.get(host)?.javaClass == loaderField.type &&
+                previousIndex != null && index >= previousIndex.getInt(host)
+            ) {
+                val count = pager.officialFeedCountReady()
+                if (index >= 0 && count - 1 - index in 3..6) {
+                    // wr uses this argument only for its preload window and end-of-list reporting.
+                    // The first index inside that window keeps all native request guards in place.
+                    return@hookMethod chain.proceed(arrayOf(count - 3))
+                }
+            }
+            chain.proceed()
+        }
         mainClass.declaredMethods.firstOrNull {
             it.name == "Bq" && Modifier.isStatic(it.modifiers) && it.parameterCount == 6 &&
                 it.parameterTypes[1] == mainClass && it.parameterTypes[5] == List::class.java
@@ -1411,13 +1437,17 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             if (!activityClass.isInstance(chain.thisObject)) return@hookMethod chain.proceed()
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    pendingStorySwipe = null
                     if (!activityPaused && !isInBackground && pausedResumeIdentity != null) clearPausedResumeIntent("user-touch")
                     val owner = currentVisibleStoryPlayer()
                     val height = (chain.thisObject as? android.app.Activity)?.window?.decorView?.height ?: 0
                     storyFlick = if (!activityPaused && !isInBackground && owner != null && height > 0) {
                         val index = owner.invokeIntGetter("D1", "getIndex") ?: -1
-                        StoryFlick(owner, index, owner.storyItemAt(index), event.x, event.y, height,
-                            System.identityHashCode(owner) == lastFlickOwnerId && event.downTime - lastFlickEnd in 0..300L)
+                        val item = owner.storyItemAt(index)
+                        val awaitingFirstRow = item == null && index in -1..0 && owner.officialFeedCountReady() <= 0
+                        StoryFlick(owner, if (awaitingFirstRow) 0 else index, item, event.x, event.y, height,
+                            System.identityHashCode(owner) == lastFlickOwnerId && event.downTime - lastFlickEnd in 0..300L,
+                            awaitingFirstRow)
                     } else null
                     lastFlickEnd = -1L
                     lastFlickOwnerId = 0
@@ -1446,6 +1476,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             chain.proceed()
         }
         activityClass.hookMethod("onPause") { chain ->
+            pendingStorySwipe = null
             storyFlick = null
             lastFlickEnd = -1L
             lastFlickOwnerId = 0
@@ -3490,7 +3521,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             }
             // Official h1 appends; a small page cannot shrink the existing adapter list.
             // Replacement guards belong exclusively to W2 / StoryVideoAdapter.F1.
-            chain.proceed()
+            chain.proceed().also { player.onStorySwipeRowsChanged() }
         }
         playerClass.declaredMethods.firstOrNull {
             it.name == "W2" && it.parameterCount == 3 &&
@@ -3522,7 +3553,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             } else {
                 runCatching { chain.proceed() }
             }
-            result.getOrElse { error ->
+            result.onSuccess { player.onStorySwipeRowsChanged() }.getOrElse { error ->
                 if (error.isRecyclerViewLayoutBusy()) {
                     Log.trace {
                         "StoryAutoNext: skip W2 during RecyclerView layout size=${incoming.size} " +
@@ -3805,6 +3836,21 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
                     method.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
             }
         } ?: return
+        // A newly attached recycler can accept a swipe before emitting its first DRAGGING
+        // transition. Only accept an UP actually handled by this story pager's inner recycler.
+        val pagerField = playerClass.declaredFields.firstOrNull {
+            it.type.name == "androidx.viewpager2.widget.ViewPager2"
+        }?.apply { isAccessible = true }
+        val recycler = runCatching { mClassLoader.loadClass("androidx.viewpager2.widget.ViewPager2\$k") }.getOrNull()
+        if (pagerField != null) recycler?.hookMethod("onTouchEvent", MotionEvent::class.java) { chain ->
+            val result = chain.proceed()
+            val flick = storyFlick
+            if (flick != null && !flick.dragging && result == true &&
+                (chain.args[0] as? MotionEvent)?.actionMasked == MotionEvent.ACTION_UP &&
+                pagerField.get(flick.owner)?.let { it === (chain.thisObject as android.view.View).parent } == true
+            ) flick.dragging = true
+            result
+        }
         callback.hookMethod("onPageScrollStateChanged", Int::class.javaPrimitiveType!!) { chain ->
             val owner = callback.declaredFields.firstOrNull { it.type == playerClass }
                 ?.also { it.isAccessible = true }?.get(chain.thisObject)
@@ -3822,7 +3868,9 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         callback.hookMethod("onPageSelected", Int::class.javaPrimitiveType!!) { chain ->
             val owner = callback.declaredFields.firstOrNull { it.type == playerClass }
                 ?.also { it.isAccessible = true }?.get(chain.thisObject)
-            owner?.prepareRetainedMainSelection(chain.args[0] as Int)
+            val index = chain.args[0] as Int
+            pendingStorySwipe?.let { if (it.owner === owner && it.index != index) pendingStorySwipe = null }
+            owner?.prepareRetainedMainSelection(index)
             val result = chain.proceed()
             if (!activityPaused && !isInBackground) {
                 owner?.scheduleForegroundMetadataHeal("page-selected")
@@ -3836,21 +3884,68 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     private fun finishStoryFlick(flick: StoryFlick, event: MotionEvent) {
         if (!flick.dragging || activityPaused || isInBackground || currentVisibleStoryPlayer() !== flick.owner) return
         val dy = event.y - flick.y
-        if (event.eventTime - event.downTime !in 1..300L || kotlin.math.abs(dy) < flick.height * 0.15f ||
+        val maxDuration = if (flick.awaitingFirstRow) 700L else 300L
+        if (event.eventTime - event.downTime !in 1..maxDuration || kotlin.math.abs(dy) < flick.height * 0.15f ||
             kotlin.math.abs(dy) < kotlin.math.abs(event.x - flick.x) * 2f || flick.index < 0) return
-        val owner = flick.owner
+        settleStorySwipe(flick.owner, flick.index, flick.item, dy < 0, flick.consecutive, event.eventTime,
+            flick.awaitingFirstRow)
+    }
+
+    private fun settleStorySwipe(
+        owner: Any, index: Int, anchor: Any?, forward: Boolean, consecutive: Boolean,
+        endTime: Long, awaitingFirstRow: Boolean,
+    ) {
         val count = owner.officialFeedCountReady()
-        val target = flick.index + if (dy < 0) 1 else -1
-        if (target !in 0 until count || flick.item == null || owner.storyItemAt(flick.index) !== flick.item) return
+        val target = index + if (forward) 1 else -1
         val current = owner.invokeIntGetter("D1", "getIndex") ?: return
-        // A native drag that already crossed several cards owns its actual destination.
-        if (current != target && current != flick.index) return
-        lastFlickOwnerId = System.identityHashCode(owner)
-        lastFlickEnd = event.eventTime
-        if (current != target || (flick.consecutive && owner.readOfficialPagerScrollState() != 0)) {
-            owner.callOfficialPagerAdvance(target, smooth = !flick.consecutive)
-            Log.trace { "StoryAutoNext: settle user flick start=${flick.index} target=$target consecutive=${flick.consecutive}" }
+        if (anchor == null && !(awaitingFirstRow && index == 0 && forward)) return
+        val item = anchor ?: owner.storyItemAt(0)
+        if (item != null && !owner.sameSwipeAnchor(index, item)) return
+        if (target !in 0 until count) {
+            if (forward && ((current == index && index == count - 1) ||
+                    (awaitingFirstRow && count <= 0 && current in -1..0))) {
+                pendingStorySwipe = PendingStorySwipe(owner, index, item, endTime + 1500L)
+            }
+            return
         }
+        // A native drag that already crossed several cards owns its actual destination.
+        if (current != target && current != index) return
+        lastFlickOwnerId = System.identityHashCode(owner)
+        lastFlickEnd = endTime
+        if (current != target || (consecutive && owner.readOfficialPagerScrollState() != 0)) {
+            owner.callOfficialPagerAdvance(target, smooth = !consecutive)
+            Log.trace { "StoryAutoNext: settle user flick start=$index target=$target consecutive=$consecutive" }
+        }
+    }
+
+    private fun Any.sameSwipeAnchor(index: Int, item: Any): Boolean {
+        val row = storyItemAt(index) ?: return false
+        return row === item || ((item.invokeLongGetter("getCid") ?: 0L) > 0 && row.storyIdentity() == item.storyIdentity())
+    }
+
+    private fun Any.onStorySwipeRowsChanged() {
+        val swipe = pendingStorySwipe ?: return
+        if (swipe.owner !== this) return
+        mainHandler.post {
+            if (pendingStorySwipe === swipe) consumePendingStorySwipe(android.os.SystemClock.uptimeMillis())
+        }
+    }
+
+    private fun consumePendingStorySwipe(now: Long) {
+        val swipe = pendingStorySwipe ?: return
+        val owner = swipe.owner
+        if (now > swipe.deadline || activityPaused || isInBackground || currentVisibleStoryPlayer() !== owner ||
+            owner.invokeIntGetter("D1", "getIndex") != swipe.index ||
+            (swipe.item != null && !owner.sameSwipeAnchor(swipe.index, swipe.item))
+        ) {
+            pendingStorySwipe = null
+            return
+        }
+        val target = swipe.index + 1
+        if (target >= owner.officialFeedCountReady() || owner.storyItemAt(target) == null) return
+        pendingStorySwipe = null
+        owner.callOfficialPagerAdvance(target, smooth = true)
+        Log.trace { "StoryAutoNext: complete pending swipe target=$target" }
     }
 
     /** User navigation supersedes an unfinished automatic resume, including its saved index. */

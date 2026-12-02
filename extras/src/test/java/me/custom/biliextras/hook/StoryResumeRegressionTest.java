@@ -181,6 +181,47 @@ public final class StoryResumeRegressionTest {
         return player;
     }
 
+    @Test public void tailSwipeCompletesOnceAfterAppendWhilePreparing() throws Exception {
+        com.bilibili.video.story.player.StoryPagerPlayer main = mainTabPlayer();
+        main.index = 4;
+        main.story.state = 2;
+        call("settleStorySwipe", main, 4, main.V1(4), true, false, 100L, false);
+        call("consumePendingStorySwipe", 110L);
+        assertEquals(4, main.D1());
+        main.adapter.items.set(4, new StoryDetail("BVmain4", 5));
+        main.h1(Arrays.asList(new StoryDetail("BVnext", 6), new StoryDetail("BVmore", 7)));
+        call("consumePendingStorySwipe", 350L);
+        assertEquals(5, main.D1());
+        main.index = 4;
+        call("consumePendingStorySwipe", 400L);
+        assertEquals(4, main.D1());
+    }
+
+    @Test public void staleOrReplacedTailDoesNotTurnThePage() throws Exception {
+        com.bilibili.video.story.player.StoryPagerPlayer main = mainTabPlayer();
+        main.index = 4;
+        call("settleStorySwipe", main, 4, main.V1(4), true, false, 100L, false);
+        main.h1(Arrays.asList(new StoryDetail("BVnext", 6)));
+        call("consumePendingStorySwipe", 1700L);
+        assertEquals(4, main.D1());
+        main.index = 5;
+        call("settleStorySwipe", main, 5, main.V1(5), true, false, 1800L, false);
+        main.adapter.items.set(5, new StoryDetail("BVnext", 16));
+        main.h1(Arrays.asList(new StoryDetail("BVlast", 7)));
+        call("consumePendingStorySwipe", 1900L);
+        assertEquals(5, main.D1());
+    }
+
+    @Test public void firstSwipeCanFinishAfterTheEmptyPagerReceivesItsRows() throws Exception {
+        com.bilibili.video.story.player.StoryPagerPlayer main = mainTabPlayer();
+        main.adapter.items.clear();
+        main.index = 0;
+        call("settleStorySwipe", main, 0, null, true, false, 100L, true);
+        main.W2(Arrays.asList(new StoryDetail("BVentry", 1), new StoryDetail("BVnext", 2)), null, 0);
+        call("consumePendingStorySwipe", 500L);
+        assertEquals(1, main.D1());
+    }
+
     @Test public void upRecreationCannotOverwriteTheMainTabsIndependentOriginalChain() throws Exception {
         com.bilibili.video.story.player.StoryPagerPlayer original = mainTabPlayer();
         java.util.List<StoryDetail> rows = new java.util.ArrayList<>(original.adapter.items);
