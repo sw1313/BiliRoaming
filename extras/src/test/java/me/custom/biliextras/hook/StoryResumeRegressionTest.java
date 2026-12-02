@@ -658,6 +658,47 @@ public final class StoryResumeRegressionTest {
         assertEquals(2, player.story.publishCalls);
     }
 
+    @Test public void ordinaryBindsInspectOnlyTheSelectedSlotAndRepairItWhenNeeded() throws Exception {
+        com.bilibili.video.story.player.StoryPagerPlayer player = pausedPlayer(4);
+        StoryDetail first = new StoryDetail("BVfirst", 10);
+        StoryDetail second = new StoryDetail("BVsecond", 20);
+        player.adapter.items.addAll(Arrays.asList(first, second));
+        player.story.R(player.tag, Arrays.asList(first, new StoryDetail("BVsecond", 30)));
+        player.story.t(player.tag, true);
+        assertEquals(true, call("ensureOfficialPlayableFeed", player, "official-x2"));
+        assertEquals(0, player.feedConversions);
+        player.index = 1;
+        assertEquals(true, call("ensureOfficialPlayableFeed", player, "official-x2"));
+        assertEquals(1, player.feedConversions);
+        assertSame(second, player.story.j(player.tag, 1));
+    }
+
+    @Test public void onlyTheVisibleCompletedItemInvokesTheNativeAutoScrollOnce() throws Exception {
+        com.bilibili.video.story.player.StoryPagerPlayer player = mainTabPlayer();
+        Method scroll = player.getClass().getDeclaredMethod("j1");
+        scroll.setAccessible(true);
+        java.lang.reflect.Field method = hook.getClass().getDeclaredField("nativeForegroundAutoScroll");
+        method.setAccessible(true);
+        method.set(hook, scroll);
+        java.lang.reflect.Field owner = hook.getClass().getDeclaredField("foregroundNonLoopStory");
+        owner.setAccessible(true);
+        owner.set(hook, player.story);
+        player.story.state = 4;
+        call("advanceCompletedForegroundStory", player.story);
+        player.story.state = 6;
+        player.playMode = 0;
+        call("advanceCompletedForegroundStory", player.story);
+        player.playMode = 1;
+        player.R = 1;
+        call("advanceCompletedForegroundStory", player.story);
+        assertEquals(0, player.autoScrollCalls);
+        player.R = 0;
+        call("advanceCompletedForegroundStory", player.story);
+        call("advanceCompletedForegroundStory", player.story);
+        assertEquals(1, player.autoScrollCalls);
+        assertEquals(4, player.index);
+    }
+
     @Test public void unpreparedCoreReloadsOnlyTheCurrentResourceAndRetainsSavedPausePosition() throws Exception {
         com.bilibili.video.story.player.StoryPagerPlayer player = pausedPlayer(5);
         player.story.position = 23000;

@@ -21,6 +21,19 @@ import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoader) {
+    private var nativeForegroundAutoScroll: Method? = null
+    private var foregroundNonLoopStory: Any? = null
+    private val completingForegroundPager = ThreadLocal<Any>()
+    private data class StoryFlick(
+        val owner: Any, val index: Int, val item: Any?, val x: Float, val y: Float, val height: Int,
+        val consecutive: Boolean, var dragging: Boolean = false,
+    )
+    private var storyFlick: StoryFlick? = null
+    private var lastFlickOwnerId = 0
+    private var lastFlickEnd = -1L
+
+    private data class IdentityGetters(val bvid: Method?, val cid: Method?)
+    private val identityGetters = ConcurrentHashMap<Class<*>, IdentityGetters>()
     private data class RetainedMainTab(
         var rows: List<Any>, var index: Int, var identity: String,
         var positionMs: Long, var paused: Boolean,
@@ -1394,14 +1407,30 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             Class.forName("com.bilibili.video.story.StoryVideoActivity", false, mClassLoader)
         }.getOrNull() ?: return
         activityClass.hookMethod("dispatchTouchEvent", MotionEvent::class.java) { chain ->
-            val event = chain.args[0] as? MotionEvent
-            // dispatchTouchEvent may be inherited, so limit the hook to the Story activity.
-            if (activityClass.isInstance(chain.thisObject) && event?.actionMasked == MotionEvent.ACTION_DOWN &&
-                !activityPaused && !isInBackground && pausedResumeIdentity != null
-            ) {
-                clearPausedResumeIntent("user-touch")
+            val event = chain.args[0] as? MotionEvent ?: return@hookMethod chain.proceed()
+            if (!activityClass.isInstance(chain.thisObject)) return@hookMethod chain.proceed()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (!activityPaused && !isInBackground && pausedResumeIdentity != null) clearPausedResumeIntent("user-touch")
+                    val owner = currentVisibleStoryPlayer()
+                    val height = (chain.thisObject as? android.app.Activity)?.window?.decorView?.height ?: 0
+                    storyFlick = if (!activityPaused && !isInBackground && owner != null && height > 0) {
+                        val index = owner.invokeIntGetter("D1", "getIndex") ?: -1
+                        StoryFlick(owner, index, owner.storyItemAt(index), event.x, event.y, height,
+                            System.identityHashCode(owner) == lastFlickOwnerId && event.downTime - lastFlickEnd in 0..300L)
+                    } else null
+                    lastFlickEnd = -1L
+                    lastFlickOwnerId = 0
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> storyFlick = null
             }
-            chain.proceed()
+            val result = chain.proceed()
+            if (event.actionMasked == MotionEvent.ACTION_UP) {
+                val flick = storyFlick
+                storyFlick = null
+                if (flick != null) finishStoryFlick(flick, event)
+            }
+            result
         }
         activityClass.hookMethod("onDestroy") { chain ->
             val finishing = runCatching {
@@ -1417,8 +1446,17 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             chain.proceed()
         }
         activityClass.hookMethod("onPause") { chain ->
+            storyFlick = null
+            lastFlickEnd = -1L
+            lastFlickOwnerId = 0
             if (!activityPaused) currentVisibleStoryPlayer()?.capturePausedResumeIntent()
             activityPaused = true
+            foregroundNonLoopStory?.let { story ->
+                foregroundNonLoopStory = null
+                if (!isAutoNextEnabled() && story.readOfficialPlayMode() != 2) {
+                    story.javaClass.cachedStoryMethod("setLooping", Boolean::class.javaPrimitiveType!!)?.invoke(story, true)
+                }
+            }
             syncVisibleOuterTabFromActivity(chain.thisObject)
             chain.proceed()
         }
@@ -2926,25 +2964,42 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             return@runCatching false
         }
         val tag = storyPagerTag() ?: return@runCatching false
+        val read = story.javaClass.cachedStoryMethod("j", String::class.java, Int::class.javaPrimitiveType!!)
+            ?: return@runCatching false
+        val count = provider.javaClass.cachedStoryMethod("z", String::class.java) ?: return@runCatching false
+        val activeTagBefore = provider.javaClass.cachedStoryMethod("u")?.invoke(provider) as? String
+        // A normal bind only consumes the selected slot. Full queue repair is still required
+        // during a handoff, or when the selected item, tag or feed length disagree.
+        if (source == "official-x2" && activeTagBefore == tag && !appBackgroundResumeHandoffEligible &&
+            !resumeFeedRestoreInProgress && System.currentTimeMillis() > postResumeFeedGuardUntilMs
+        ) {
+            val index = invokeIntGetter("D1", "getIndex") ?: -1
+            val size = officialFeedCountReady()
+            if (index in 0 until size && (count.invoke(provider, tag) as? Number)?.toInt() == size) {
+                val selectedCid = storyItemAt(index)?.invokeLongGetter("getCid")
+                val playableCid = read.invoke(story, tag, index)?.invokeLongGetter("getCid")
+                if (selectedCid != null && selectedCid > 0 && selectedCid == playableCid) return@runCatching true
+            }
+        }
         val rows = captureResumeFeedSnapshot() ?: return@runCatching false
         val convert = javaClass.declaredMethods.firstOrNull {
             it.name == "l3" && it.parameterTypes.contentEquals(arrayOf(List::class.java))
         }?.apply { isAccessible = true } ?: return@runCatching false
         val params = convert.invoke(this, ArrayList(rows)) as? List<*> ?: return@runCatching false
         if (params.size != rows.size) return@runCatching false
-        val read = story.javaClass.methods.firstOrNull {
-            it.name == "j" && it.parameterTypes.contentEquals(arrayOf(String::class.java, Int::class.javaPrimitiveType))
-        } ?: return@runCatching false
-        val count = provider.javaClass.getMethod("z", String::class.java)
         fun matches(): Boolean = (count.invoke(provider, tag) as? Number)?.toInt() == params.size &&
             params.indices.all { index ->
                 val expected = params[index]
                 val actual = read.invoke(story, tag, index)
                 if (expected == null || actual == null) expected == null && actual == null
-                else identitiesMatch(expected.storyIdentity(), actual.storyIdentity())
+                else {
+                    val cid = expected.invokeLongGetter("getCid") ?: 0L
+                    if (cid > 0) cid == actual.invokeLongGetter("getCid")
+                    else identitiesMatch(expected.storyIdentity(), actual.storyIdentity())
+                }
             }
-        val activeTagBefore = provider.javaClass.cachedStoryMethod("u")?.invoke(provider) as? String
-        if (!matches()) {
+        val alreadyMatched = matches()
+        if (!alreadyMatched) {
             story.javaClass.getMethod("R", String::class.java, List::class.java).invoke(story, tag, params)
             Log.trace {
                 "StoryAutoNext: republish original playable feed rows=${rows.size} source=$source " +
@@ -2956,7 +3011,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
                 .invoke(story, tag, true)
             Log.trace { "StoryAutoNext: activate playable feed tag=$tag source=$source" }
         }
-        matches()
+        alreadyMatched || matches()
     }.getOrElse {
         Log.e(it)
         false
@@ -3419,6 +3474,9 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             }
             chain.proceed()
         }
+        nativeForegroundAutoScroll = playerClass.declaredMethods.firstOrNull {
+            it.name == "j1" && it.parameterCount == 0 && it.returnType == Void.TYPE
+        }?.apply { isAccessible = true }
         hookStoryPlayerLooping()
         hookForegroundSync(playerClass)
         playerClass.hookMethod("h1", List::class.java) { chain ->
@@ -3499,7 +3557,11 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
                 playingStoryKey = activeStoryKey
             }
             reconcileTrackedIndexOnAddVideo(player, backgroundLoadActive = false)
-            hookRuntimeTargets(player)
+            // w2 discovers runtime hook classes. Ordinary recommendation appends reuse them
+            // and can arrive in the middle of a fling on the UI thread.
+            player.liveStoryPlayerCoreFrom()?.let { activePlayerCore = it }
+            player.storyVideoAdapterOrNull()?.javaClass?.let { hookStoryVideoAdapterClass(it) }
+            player.innerStoryPlayer()?.let { armForegroundAutoScroll(it) }
             ensurePolling()
             result
         }
@@ -3627,6 +3689,8 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             // Delayed lifecycle resumes can arrive after w2's handoff ended. Only real input
             // releases the pause intent, rather than treating a PLAYING callback as user intent.
             if (pausedOwner != null && (state == 3 || state == 4)) story.pauseRetainedResumeIfReady()
+            if (state == 4) armForegroundAutoScroll(story)
+            if (state == 6) advanceCompletedForegroundStory(story)
             if ((state == 4 || state == 5) && !activityPaused && !isInBackground) {
                 currentVisibleStoryPlayer()?.takeIf { it.innerStoryPlayer() === story }
                     ?.scheduleForegroundMetadataHeal("native-item-ready")
@@ -3642,6 +3706,43 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         Log.s("StoryAutoNext: hooked paused-state retention for h2 and prepared callback")
     }
 
+    /** Leave the decoder on its last frame while the native pager scrolls to the next item. */
+    private fun foregroundAutoScrollPager(story: Any): Any? {
+        if (nativeForegroundAutoScroll == null || activityPaused || isInBackground) return null
+        val pager = currentVisibleStoryPlayer() ?: return null
+        if (pager.innerStoryPlayer() !== story || pager.readOfficialPagerStateQ() != 3 ||
+            pager.readOfficialPlayMode() != 1) return null
+        val layout = story.javaClass.cachedStoryMethod("i")?.invoke(story) as? Enum<*> ?: return null
+        if (layout.name != "VERTICAL_FULLSCREEN" ||
+            pager.javaClass.cachedStoryMethod("Q1")?.invoke(pager) != null) return null
+        val index = pager.invokeIntGetter("D1") ?: return null
+        return pager.takeIf { index >= 0 && index + 1 < pager.officialFeedCountReady() }
+    }
+
+    private fun armForegroundAutoScroll(story: Any) {
+        val eligible = foregroundAutoScrollPager(story) != null
+        if (eligible || foregroundNonLoopStory === story) {
+            // Go through the regular setter so changes of mode or layout release our override.
+            story.javaClass.cachedStoryMethod("setLooping", Boolean::class.javaPrimitiveType!!)
+                ?.invoke(story, story.readOfficialPlayMode() != 2)
+        }
+    }
+
+    private fun advanceCompletedForegroundStory(story: Any) {
+        if (foregroundNonLoopStory !== story) return
+        val pager = foregroundAutoScrollPager(story) ?: return
+        val index = pager.invokeIntGetter("D1") ?: return
+        if (pager.readOfficialPagerScrollState() != 0 || story.invokeIntGetter("getState") != 6 ||
+            !identitiesMatch(pager.storyIdentityAt(index), pager.captureEnginePlayingIdentity())) return
+        completingForegroundPager.set(pager)
+        try {
+            nativeForegroundAutoScroll?.invoke(pager)
+        } finally {
+            completingForegroundPager.remove()
+        }
+        Log.trace { "StoryAutoNext: foreground completion index=$index next=${pager.invokeIntGetter("D1")}" }
+    }
+
     private fun hookStoryPlayerLooping() {
         val storyPlayerClass = "com.bilibili.video.story.player.StoryPlayer".let {
             runCatching { Class.forName(it, false, mClassLoader) }.getOrNull()
@@ -3651,6 +3752,12 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             if (requested == true && isInBackground && isAutoNextEnabled()) {
                 return@hookMethod null
             }
+            if (requested == true && foregroundAutoScrollPager(chain.thisObject) != null) {
+                val result = chain.proceed(arrayOf<Any>(false))
+                foregroundNonLoopStory = chain.thisObject
+                return@hookMethod result
+            }
+            if (foregroundNonLoopStory === chain.thisObject) foregroundNonLoopStory = null
             chain.proceed()
         }
         Log.s("StoryAutoNext: hooked ${storyPlayerClass.name}.setLooping")
@@ -3702,6 +3809,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             val owner = callback.declaredFields.firstOrNull { it.type == playerClass }
                 ?.also { it.isAccessible = true }?.get(chain.thisObject)
             if (chain.args[0] == 1) { // ViewPager2.SCROLL_STATE_DRAGGING: a real touch gesture.
+                storyFlick?.takeIf { it.owner === owner }?.dragging = true
                 owner?.releaseForegroundResumeForUserDrag()
             }
             val result = chain.proceed()
@@ -3722,6 +3830,27 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             result
         }
         Log.s("StoryAutoNext: hooked ${callback.name} user drag resume release")
+    }
+
+    /** Keep a second fast flick from settling back onto the preceding flick's destination. */
+    private fun finishStoryFlick(flick: StoryFlick, event: MotionEvent) {
+        if (!flick.dragging || activityPaused || isInBackground || currentVisibleStoryPlayer() !== flick.owner) return
+        val dy = event.y - flick.y
+        if (event.eventTime - event.downTime !in 1..300L || kotlin.math.abs(dy) < flick.height * 0.15f ||
+            kotlin.math.abs(dy) < kotlin.math.abs(event.x - flick.x) * 2f || flick.index < 0) return
+        val owner = flick.owner
+        val count = owner.officialFeedCountReady()
+        val target = flick.index + if (dy < 0) 1 else -1
+        if (target !in 0 until count || flick.item == null || owner.storyItemAt(flick.index) !== flick.item) return
+        val current = owner.invokeIntGetter("D1", "getIndex") ?: return
+        // A native drag that already crossed several cards owns its actual destination.
+        if (current != target && current != flick.index) return
+        lastFlickOwnerId = System.identityHashCode(owner)
+        lastFlickEnd = event.eventTime
+        if (current != target || (flick.consecutive && owner.readOfficialPagerScrollState() != 0)) {
+            owner.callOfficialPagerAdvance(target, smooth = !flick.consecutive)
+            Log.trace { "StoryAutoNext: settle user flick start=${flick.index} target=$target consecutive=${flick.consecutive}" }
+        }
     }
 
     /** User navigation supersedes an unfinished automatic resume, including its saved index. */
@@ -3757,6 +3886,14 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
 
     private fun hookForegroundSync(playerClass: Class<*>) {
         hookForegroundUserDrag(playerClass)
+        val layoutObserver = runCatching { mClassLoader.loadClass("${playerClass.name}\$j") }.getOrNull()
+        layoutObserver?.declaredMethods?.firstOrNull {
+            it.name == "a" && it.parameterTypes.singleOrNull()?.name == "tv.danmaku.biliplayerv2.ControlContainerType"
+        }?.hookMethod { chain ->
+            val result = chain.proceed()
+            currentVisibleStoryPlayer()?.innerStoryPlayer()?.let { armForegroundAutoScroll(it) }
+            result
+        }
         val u2PauseMethod = playerClass.declaredMethods.firstOrNull {
             it.name == "u2" && it.parameterCount == 0
         }
@@ -3940,6 +4077,19 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             // Official x2: w1(D1)→h2. Hook only defers i3→x2 during w2 F2 catch-up — no mutate f208480t.
             x2Method.hookMethod { chain ->
                 val player = chain.thisObject
+                // Programmatic selection can bind the new source before the first scroll pixel,
+                // exposing the previous card's cover. Use the pager's own bind-on-idle flag.
+                if (completingForegroundPager.get() === player && player.readOfficialPagerScrollState() == 2) {
+                    val deferred = runCatching {
+                        val callback = playerClass.declaredFields.first { it.type.name == "${playerClass.name}\$h" }
+                            .apply { isAccessible = true }.get(player)
+                        callback.javaClass.getDeclaredField("a").apply { isAccessible = true }.setBoolean(callback, true)
+                    }.isSuccess
+                    if (deferred) {
+                        Log.trace { "StoryAutoNext: bind completed story's successor at scroll idle" }
+                        return@hookMethod null
+                    }
+                }
                 player.restoreRetainedMainTabIfNeeded()
                 player.restoreGuardedResumeFeedBeforeX2()
                 if (!player.alignBeforePostResumeX2IfNeeded("official")) {
@@ -4084,9 +4234,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     /** Identity (bvid/cid) of the adapter item at the given index (V1). */
     private fun Any.storyItemAt(index: Int): Any? = runCatching {
         if (index < 0) return null
-        val v1 = javaClass.methods.firstOrNull {
-            it.name == "V1" && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
-        } ?: return null
+        val v1 = javaClass.cachedStoryMethod("V1", Int::class.javaPrimitiveType!!) ?: return null
         v1.invoke(this, index)
     }.getOrNull()
 
@@ -4128,14 +4276,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     }
 
     /** Identity (bvid/cid) of the adapter item at the given index (V1). */
-    private fun Any.storyIdentityAt(index: Int): String? = runCatching {
-        if (index < 0) return null
-        val v1 = javaClass.methods.firstOrNull {
-            it.name == "V1" && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
-        } ?: return null
-        val item = v1.invoke(this, index) ?: return null
-        item.storyIdentity()
-    }.getOrNull()
+    private fun Any.storyIdentityAt(index: Int): String? = storyItemAt(index)?.storyIdentity()
 
     private fun storyIdentityAt(index: Int): String? = activeStoryPlayer?.storyIdentityAt(index)
 
@@ -6322,14 +6463,13 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         javaClass.name == HOST_MAIN || javaClass.name == HOST_SPACE
 
     private fun Any.storyIdentity(): String {
-        val bvid = runCatching {
-            javaClass.methods.firstOrNull { it.parameterCount == 0 && it.name in setOf("getBvid", "getBvId") }
-                ?.invoke(this) as? String
-        }.getOrNull()
-        val cid = runCatching {
-            javaClass.methods.firstOrNull { it.parameterCount == 0 && it.name == "getCid" }
-                ?.invoke(this) as? Number
-        }.getOrNull()?.toLong()
+        // PlayableParams can expose only a cid. Cache absent optional getters as well.
+        val getters = identityGetters.getOrPut(javaClass) {
+            IdentityGetters(javaClass.cachedStoryMethod("getBvid") ?: javaClass.cachedStoryMethod("getBvId"),
+                javaClass.cachedStoryMethod("getCid"))
+        }
+        val bvid = runCatching { getters.bvid?.invoke(this) as? String }.getOrNull()
+        val cid = runCatching { getters.cid?.invoke(this) as? Number }.getOrNull()?.toLong()
         return "${bvid ?: "unknown"}/${cid ?: 0L}"
     }
 }

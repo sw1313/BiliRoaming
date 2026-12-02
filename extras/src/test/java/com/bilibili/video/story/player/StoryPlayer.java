@@ -1,6 +1,9 @@
 package com.bilibili.video.story.player;
 
 public final class StoryPlayer {
+    public enum Layout { VERTICAL_FULLSCREEN, LANDSCAPE_FULLSCREEN }
+    public Layout layout = Layout.VERTICAL_FULLSCREEN;
+    public Layout i() { return layout; }
     public boolean G = true;
     public boolean b1;
     public Object renderRoot;
