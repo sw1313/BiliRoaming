@@ -1,10 +1,20 @@
 package me.custom.biliextras.hook
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import me.custom.biliextras.R
 import me.custom.biliextras.utils.Log
@@ -17,6 +27,7 @@ class LiveRoomDislikeHook(classLoader: ClassLoader) : BaseHook(classLoader) {
     private val main = Handler(Looper.getMainLooper())
     private val requests = Executors.newSingleThreadExecutor()
     private val roomsInFlight = mutableSetOf<Long>()
+    private var blockFeed: LiveRoomBlockFeed? = null
     private var dislikeIcon = 0
 
     // Reuse the native home card's feed context when the user entered from the live tab.
@@ -36,6 +47,11 @@ class LiveRoomDislikeHook(classLoader: ClassLoader) : BaseHook(classLoader) {
         val feedback = apiType.methods.single { it.name == "feedback" && it.parameterCount == 8 }
         val roomModel = panel.getMethod("jp").returnType
         val roomId = roomModel.getDeclaredMethod("getRoomId").apply { isAccessible = true }
+        val roomData = roomModel.getDeclaredMethod("M2").apply { isAccessible = true }
+        val dataId = roomData.returnType.getMethod("getRoomId")
+        val anchorId = roomData.returnType.getMethod("getAnchorId")
+        val areaId = roomData.returnType.getMethod("getAreaId")
+        val areaName = roomData.returnType.getMethod("getAreaName")
         val panelRows = panel.getDeclaredMethod("rq", List::class.java)
         val dismiss = panel.getMethod("dismiss")
         val next = pager.getMethod("j", Int::class.javaPrimitiveType)
@@ -44,6 +60,8 @@ class LiveRoomDislikeHook(classLoader: ClassLoader) : BaseHook(classLoader) {
         val setTitle = item.getMethod("E", String::class.java)
         val itemConstructor = item.getDeclaredConstructor()
 
+        runCatching { LiveRoomBlockFeed(mClassLoader, main).also { it.install() } }
+            .onSuccess { blockFeed = it }.onFailure { Log.e(it) }
         captureHomeCards()
         item.hookMethod("g") { chain ->
             if (getBizId.invoke(chain.thisObject) == DISLIKE_BIZ_ID && dislikeIcon != 0) dislikeIcon
@@ -87,52 +105,82 @@ class LiveRoomDislikeHook(classLoader: ClassLoader) : BaseHook(classLoader) {
                 val root = panel.getMethod("jp").invoke(dialog)
                 val current = roomId.invoke(root) as Long
                 if (current <= 0 || !window.isShowing || current in roomsInFlight) return@runCatching
-                val roomPager = activity.findViewById<View>(activity.window.decorView.hostId("rv_room_list"))
+                val roomPager = activity.findViewById<ViewGroup>(activity.window.decorView.hostId("rv_room_list"))
                 if (!pager.isInstance(roomPager)) return@runCatching
 
-                val context = homeFeedbackContext(current)
-                roomsInFlight.add(current)
-                requests.execute {
-                    val sent = runCatching {
-                        val call = feedback.invoke(api.value, current, current, "un_interest", "dislike",
-                            context.page, context.index, "small_card_v1", context.source)!!
-                        val response = call.javaClass.getMethod("execute").invoke(call)!!
-                        val body = response.javaClass.getMethod("body").invoke(response)
-                        val code = body?.javaClass?.getField("code")?.getInt(body)
-                        check(code == 0) { "直播反馈失败（${code ?: response.javaClass.getMethod("code").invoke(response)}）" }
+                val home = homeFeedback(current)
+                val data = roomData.invoke(root)
+                val identity = if (data != null && dataId.invoke(data) == current) {
+                    LiveRoomIdentity(current, anchorId.invoke(data) as Long, areaId.invoke(data) as Long,
+                        areaName.invoke(data) as String, anchorName = blockFeed?.name(current).orEmpty())
+                } else {
+                    LiveRoomIdentity(current, anchorName = blockFeed?.name(current).orEmpty())
+                }
+                blockFeed?.remember(identity)
+
+                showReasons(activity, feedbackChoices(identity, home.reasons)) { reasonDialog, choice, alsoBlock, setBusy ->
+                    if (roomId.invoke(root) != current || !roomsInFlight.add(current)) return@showReasons
+                    setBusy(true)
+                    val rule = choice.rule
+                    if (alsoBlock) LiveRoomBlockRules.add(rule)
+                    // Look up already loaded pages while the feedback call is in flight.
+                    var cachedPagesReady = !alsoBlock || blockFeed == null
+                    var complete: (() -> Unit)? = null
+                    if (!cachedPagesReady) blockFeed?.resolveExisting(roomPager, rule) {
+                        cachedPagesReady = true
+                        complete?.invoke()
                     }
-                    main.post {
-                        roomsInFlight.remove(current)
-                        if (!window.isShowing || activity.isFinishing || activity.isDestroyed) return@post
-                        sent.onFailure {
-                            Log.e(it)
-                            Toast.makeText(activity, "提交不感兴趣失败，请重试", Toast.LENGTH_SHORT).show()
-                        }.onSuccess {
-                            runCatching {
-                                if (roomId.invoke(root) != current) return@runCatching
-                                val menuView = panel.getMethod("getView").invoke(dialog) as? View ?: return@runCatching
-                                val advance = Runnable {
-                                    runCatching {
-                                        if (activity.isFinishing || activity.isDestroyed ||
-                                            roomId.invoke(root) != current || !roomPager.isAttachedToWindow
-                                        ) return@runCatching
-                                        val moved = next.invoke(roomPager, 1) == true
-                                        Log.trace { "LiveRoomDislike: feedback accepted, advance=$moved" }
-                                        Toast.makeText(activity,
-                                            if (moved) "已标记不感兴趣" else "已标记不感兴趣，暂无下一间直播",
-                                            Toast.LENGTH_SHORT).show()
-                                    }.onFailure { Log.e(it) }
+                    requests.execute {
+                        val sent = runCatching {
+                            val call = feedback.invoke(api.value, current, choice.targetId, choice.idType, "dislike",
+                                home.page, home.index, "small_card_v1", home.source)!!
+                            val response = call.javaClass.getMethod("execute").invoke(call)!!
+                            val body = response.javaClass.getMethod("body").invoke(response)
+                            val code = body?.javaClass?.getField("code")?.getInt(body)
+                            check(code == 0) {
+                                "直播反馈失败（${code ?: response.javaClass.getMethod("code").invoke(response)}）"
+                            }
+                        }.onFailure { Log.e(it) }
+                        main.post {
+                            complete = finish@{
+                                roomsInFlight.remove(current)
+                                if (!reasonDialog.isShowing || !window.isShowing || activity.isFinishing ||
+                                    activity.isDestroyed
+                                ) return@finish
+                                if (sent.isFailure && !alsoBlock) {
+                                    setBusy(false)
+                                    Toast.makeText(activity, "提交不感兴趣失败，请重试", Toast.LENGTH_SHORT).show()
+                                    return@finish
                                 }
-                                menuView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-                                    override fun onViewAttachedToWindow(view: View) = Unit
-                                    override fun onViewDetachedFromWindow(view: View) {
-                                        view.removeOnAttachStateChangeListener(this)
-                                        roomPager.post(advance)
+                                runCatching {
+                                    reasonDialog.dismiss()
+                                    if (roomId.invoke(root) != current) return@runCatching
+                                    val menuView = panel.getMethod("getView").invoke(dialog) as? View
+                                    val advance = Runnable {
+                                        runCatching {
+                                            if (activity.isFinishing || activity.isDestroyed ||
+                                                roomId.invoke(root) != current || !roomPager.isAttachedToWindow
+                                            ) return@runCatching
+                                            val moved = blockFeed?.advance(roomPager) ?: (next.invoke(roomPager, 1) == true)
+                                            Log.trace {
+                                                "LiveRoomDislike: ${choice.idType} accepted=${sent.isSuccess}, block=$alsoBlock, advance=$moved"
+                                            }
+                                            val status = when {
+                                                sent.isFailure -> "已屏蔽，提交不感兴趣失败"
+                                                alsoBlock -> "已标记不感兴趣并屏蔽"
+                                                else -> "已标记不感兴趣"
+                                            }
+                                            Toast.makeText(activity, if (moved) status else "$status，暂无下一间直播",
+                                                Toast.LENGTH_SHORT).show()
+                                        }.onFailure { Log.e(it) }
                                     }
-                                })
-                                dismiss.invoke(dialog)
-                                if (window.isShowing) window.dismiss()
-                            }.onFailure { Log.e(it) }
+                                    dismissAndAdvance(menuView, roomPager, advance) {
+                                        dismiss.invoke(dialog)
+                                        if (window.isShowing) window.dismiss()
+                                    }
+                                }.onFailure { Log.e(it) }
+                            }
+                            if (cachedPagesReady) complete?.invoke()
                         }
                     }
                 }
@@ -156,18 +204,146 @@ class LiveRoomDislikeHook(classLoader: ClassLoader) : BaseHook(classLoader) {
         }
     }
 
-    private fun homeFeedbackContext(roomId: Long): FeedbackContext {
+    private fun homeFeedback(roomId: Long): FeedbackContext {
         val model = synchronized(homeCards) { homeCards[roomId] } ?: return FeedbackContext(1, 0, 0)
         val card = model.javaClass.getMethod("a").invoke(model)!!
+        val groups = card.javaClass.getField("feedback").get(card) as? List<*>
+        val group = groups?.filterNotNull()?.firstOrNull { it.javaClass.getField("type").get(it) == "dislike" }
+        val reasons = group?.javaClass?.getField("reasons")?.get(group) as? List<*>
         return FeedbackContext(
             (model.javaClass.getMethod("getPageInSource").invoke(model) as Int) + 1,
             (model.javaClass.getMethod("getPageIndex").invoke(model) as Int) - 1,
             card.javaClass.getField("jumpFromExtend").getInt(card),
+            reasons.orEmpty().filterNotNull().associate { reason ->
+                val type = reason.javaClass
+                type.getField("idType").get(reason).toString() to HomeReason(
+                    type.getField("id").getLong(reason), type.getField("name").get(reason) as? String ?: "",
+                )
+            },
         )
     }
 
+    private fun feedbackChoices(room: LiveRoomIdentity, reasons: Map<String, HomeReason>): List<FeedbackChoice> =
+        buildList {
+            val up = reasons["anchor"]?.takeIf { room.uid <= 0 || it.targetId == room.uid }
+            val uid = up?.targetId?.takeIf { it > 0 } ?: room.uid
+            val name = up?.label?.substringAfter(':')?.trim().orEmpty().ifBlank { room.anchorName }
+            if (uid > 0) add(FeedbackChoice("anchor", uid, LiveBlockRule(LiveBlockKind.UP, uid.toString(), name)))
+            val area = reasons["area_id"]?.takeIf { room.areaId <= 0 || it.targetId == room.areaId }
+            val areaId = area?.targetId?.takeIf { it > 0 } ?: room.areaId
+            val areaName = room.areaName.ifBlank { area?.label?.substringAfter(':')?.trim().orEmpty() }
+            if (areaId > 0) add(FeedbackChoice("area_id", areaId,
+                LiveBlockRule(LiveBlockKind.AREA, areaId.toString(), areaName)))
+            add(FeedbackChoice("un_interest", reasons["un_interest"]?.targetId ?: room.roomId,
+                LiveBlockRule(LiveBlockKind.ROOM, room.roomId.toString(), name)))
+        }
+
+    private fun showReasons(
+        activity: Activity,
+        choices: List<FeedbackChoice>,
+        onSelect: (AlertDialog, FeedbackChoice, Boolean, (Boolean) -> Unit) -> Unit,
+    ) {
+        val builder = AlertDialog.Builder(activity, android.R.style.Theme_Material_Dialog_Alert)
+        val context = builder.context
+        fun dp(value: Int) = (value * context.resources.displayMetrics.density + 0.5f).toInt()
+        val accent = 0xFFFB7299.toInt()
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), dp(4))
+        }
+        val entries = choices.toMutableList()
+        val rows = choices.map { choice ->
+            TextView(context).apply {
+                text = when {
+                    choice.rule.kind == LiveBlockKind.ROOM -> "当前直播间"
+                    choice.rule.needsAreaName -> "分区名称加载中…"
+                    else -> choice.rule.displayText
+                }
+                isEnabled = !choice.rule.needsAreaName
+                setTextColor(Color.WHITE)
+                textSize = 16f
+                minHeight = dp(48)
+                gravity = Gravity.CENTER_VERTICAL
+                val ripple = TypedValue()
+                context.theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)
+                if (ripple.resourceId != 0) setBackgroundResource(ripple.resourceId)
+                body.addView(this, LinearLayout.LayoutParams(-1, -2))
+            }
+        }
+        val alsoBlock = CheckBox(context).apply {
+            text = "同时屏蔽该项"
+            setTextColor(0xFFD0CED5.toInt())
+            buttonTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(accent, 0xFFAAA7B0.toInt()),
+            )
+            minHeight = dp(48)
+            isChecked = ePrefs.getBoolean(LiveRoomBlockRules.ALSO_BLOCK_KEY, false)
+            setOnCheckedChangeListener { _, checked ->
+                ePrefs.edit().putBoolean(LiveRoomBlockRules.ALSO_BLOCK_KEY, checked).apply()
+            }
+            body.addView(this)
+        }
+        val dialog = builder.setTitle("不感兴趣")
+            .setView(body).setNegativeButton(android.R.string.cancel, null).show()
+        dialog.window?.setBackgroundDrawable(GradientDrawable().apply {
+            setColor(0xFF18171F.toInt())
+            cornerRadius = dp(16).toFloat()
+        })
+        val cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+        cancel.setTextColor(accent)
+        rows.forEachIndexed { index, row ->
+            row.setOnClickListener {
+                onSelect(dialog, entries[index], alsoBlock.isChecked) { busy ->
+                    rows.forEachIndexed { i, item -> item.isEnabled = !busy && !entries[i].rule.needsAreaName }
+                    alsoBlock.isEnabled = !busy
+                    cancel.isEnabled = !busy
+                    dialog.setCancelable(!busy)
+                    dialog.setCanceledOnTouchOutside(!busy)
+                }
+            }
+        }
+        val areaIndex = entries.indexOfFirst { it.rule.needsAreaName }
+        if (areaIndex >= 0) {
+            LiveRoomMetadataApi.loadAreaNames { names ->
+                if (!dialog.isShowing) return@loadAreaNames
+                val choice = entries[areaIndex]
+                val row = rows[areaIndex]
+                val name = names[choice.rule.value]
+                if (name == null) {
+                    row.text = "分区名称暂不可用"
+                } else {
+                    val entry = choice.copy(rule = choice.rule.copy(label = name))
+                    entries[areaIndex] = entry
+                    row.text = entry.rule.displayText
+                    row.isEnabled = alsoBlock.isEnabled
+                }
+            }
+        }
+    }
+
+    private fun dismissAndAdvance(view: View?, pager: View, advance: Runnable, dismiss: () -> Unit) {
+        if (view?.isAttachedToWindow != true) {
+            dismiss()
+            pager.post(advance)
+            return
+        }
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = Unit
+            override fun onViewDetachedFromWindow(view: View) {
+                view.removeOnAttachStateChangeListener(this)
+                pager.post(advance)
+            }
+        })
+        dismiss()
+    }
+
     private fun View.hostId(name: String) = resources.getIdentifier(name, "id", context.packageName)
-    private data class FeedbackContext(val page: Int, val index: Int, val source: Int)
+    private data class FeedbackChoice(val idType: String, val targetId: Long, val rule: LiveBlockRule)
+    private data class HomeReason(val targetId: Long, val label: String)
+    private data class FeedbackContext(
+        val page: Int, val index: Int, val source: Int, val reasons: Map<String, HomeReason> = emptyMap(),
+    )
 
     companion object {
         const val PREF_KEY = "live_room_dislike"

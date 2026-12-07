@@ -37,8 +37,8 @@ android {
         applicationId = "me.custom.biliextras"
         minSdk = 24
         targetSdk = 35
-        versionCode = 111
-        versionName = "1.0.118"
+        versionCode = 113
+        versionName = "1.0.120"
     }
 
     buildTypes {

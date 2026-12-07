@@ -11,6 +11,8 @@ import android.os.Bundle
 import android.preference.*
 import android.view.ViewGroup
 import android.widget.TextView
+import me.custom.biliextras.hook.LiveRoomBlockListDialog
+import me.custom.biliextras.hook.LiveRoomBlockRules
 import me.custom.biliextras.hook.LiveRoomDislikeHook
 import me.custom.biliextras.hook.StoryDiversionPrefs
 import me.custom.biliextras.hook.StoryUpBlockListDialog
@@ -53,8 +55,10 @@ class ExtrasSettingDialog(context: Context) : AlertDialog.Builder(context) {
             }
             findPreference("story_diversion_settings")?.onPreferenceClickListener = this
             findPreference("story_block_up_list")?.onPreferenceClickListener = this
+            findPreference(LiveRoomBlockRules.PREF_KEY)?.onPreferenceClickListener = this
             updateStoryDiversionSummary()
             refreshStoryBlockUpSummary()
+            refreshLiveRoomBlockSummary()
         }
 
         override fun onDestroy() {
@@ -82,8 +86,19 @@ class ExtrasSettingDialog(context: Context) : AlertDialog.Builder(context) {
                     showStoryBlockUpEditor()
                     true
                 }
+                LiveRoomBlockRules.PREF_KEY -> {
+                    val context = activity ?: return false
+                    LiveRoomBlockListDialog.show(context, ::refreshLiveRoomBlockSummary)
+                    true
+                }
                 else -> false
             }
+        }
+
+        private fun refreshLiveRoomBlockSummary() {
+            val count = LiveRoomBlockRules.all().size
+            findPreference(LiveRoomBlockRules.PREF_KEY)?.summary =
+                if (count == 0) "添加直播推荐流要屏蔽的 UP 主、分区或直播间" else "已屏蔽 $count 项，点击管理"
         }
 
         private fun updateStoryDiversionSummary() {

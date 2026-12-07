@@ -99,6 +99,9 @@
             android:key="live_room_dislike"
             android:summary="@string/live_room_dislike_summary"
             android:title="@string/live_room_dislike_title" />
+        <Preference
+            android:key="live_room_block_list"
+            android:title="@string/live_room_block_list_title" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="@string/misc_group">

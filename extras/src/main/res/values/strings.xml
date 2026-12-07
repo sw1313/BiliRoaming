@@ -31,7 +31,8 @@
     <string name="live_room_dislike">不感兴趣</string>
     <string name="live_group">直播</string>
     <string name="live_room_dislike_title">直播间不感兴趣</string>
-    <string name="live_room_dislike_summary">在直播间菜单首位显示「不感兴趣」，提交成功后关闭菜单并滚动到下一间直播。</string>
+    <string name="live_room_dislike_summary">在直播间菜单显示「不感兴趣」，支持选原因、同时屏蔽并滚到下一间直播。</string>
+    <string name="live_room_block_list_title">直播推荐屏蔽列表</string>
     <string name="story_foreground_group">竖屏前台播放</string>
     <string name="story_foreground_prefetch_title">提前加载主推荐列表</string>
     <string name="story_foreground_prefetch_summary">从首页进入竖屏视频后，提前准备约 16 条推荐，滑到末尾可重试加载。</string>
