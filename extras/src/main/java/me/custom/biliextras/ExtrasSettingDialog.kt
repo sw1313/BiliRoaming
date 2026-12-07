@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.preference.*
 import android.view.ViewGroup
 import android.widget.TextView
+import me.custom.biliextras.hook.LiveRoomDislikeHook
 import me.custom.biliextras.hook.StoryDiversionPrefs
 import me.custom.biliextras.hook.StoryUpBlockListDialog
 import me.custom.biliextras.hook.StoryUpBlockPrefs
@@ -45,6 +46,7 @@ class ExtrasSettingDialog(context: Context) : AlertDialog.Builder(context) {
                 "block_charging_video_log",
                 "block_promoted_video",
                 "show_info",
+                LiveRoomDislikeHook.PREF_KEY,
                 Log.KEY_VERBOSE,
             ).forEach {
                 findPreference(it)?.onPreferenceChangeListener = this

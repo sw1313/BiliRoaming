@@ -19,7 +19,9 @@ object SponsorBlockPrefs {
     const val KEY_SAVED_SECONDS = "sponsorblock_saved_seconds"
     const val KEY_LAST_STATUS = "sponsorblock_last_status"
 
-    const val DEFAULT_SERVER = "https://bsbsb.top"
+    // Primary nodes from BilibiliSponsorBlock/server_list (data/servers.json).
+    const val DEFAULT_SERVER = "https://bsb.prts.cc"
+    const val FALLBACK_SERVER = "https://bsb.mugendaimewtype.com"
     const val DEFAULT_BLOCK_LIMIT = 0.0f
 
     val enabled: Boolean
@@ -55,11 +57,17 @@ object SponsorBlockPrefs {
         get() = ePrefs.getString(KEY_USER_INFO, "未获取") ?: "未获取"
 
     val server: String
-        get() = ePrefs.getString(KEY_SERVER, DEFAULT_SERVER)
-            ?.trim()
-            ?.trimEnd('/')
-            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-            ?: DEFAULT_SERVER
+        get() = resolveServer(ePrefs.getString(KEY_SERVER, null))
+
+    internal fun resolveServer(saved: String?): String {
+        val url = saved?.trim()?.trimEnd('/') ?: return DEFAULT_SERVER
+        return when (url.lowercase()) {
+            "https://bsbsb.top", "https://www.bsbsb.top",
+            "http://bsbsb.top", "http://www.bsbsb.top" -> DEFAULT_SERVER
+            else -> url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                ?: DEFAULT_SERVER
+        }
+    }
 
     val status: String
         get() = ePrefs.getString(KEY_LAST_STATUS, "未检测") ?: "未检测"
@@ -125,7 +133,7 @@ object SponsorBlockPrefs {
     }
 
     fun setServer(value: String) {
-        ePrefs.edit().putString(KEY_SERVER, value).commit()
+        ePrefs.edit().putString(KEY_SERVER, value).remove(KEY_LAST_STATUS).remove(KEY_USER_INFO).commit()
     }
 
     fun addStats(savedSeconds: Long) {

@@ -50,6 +50,7 @@ class XposedInit : XposedModule() {
                     startHook { ExtrasSettingHook(classLoader) }
                     startHook { BlockUpShareGoodsHook(classLoader) }
                     startHook { BlockStoryLiveHook(classLoader) }
+                    startHook { LiveRoomDislikeHook(classLoader) }
                     startHook { BlockStoryBoostHook(classLoader) }
                     startHook { BlockStoryUpHook(classLoader) }
                     startHook { BlockStoryGoodsHook(classLoader) }

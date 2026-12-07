@@ -56,7 +56,12 @@ object SponsorBlockSettingsDialogs {
         }
         AlertDialog.Builder(context)
             .setTitle("空降助手服务器")
+            .setMessage("默认服务器不可用时，片段查询会尝试备用主站。")
             .setView(editText)
+            .setNeutralButton("恢复默认") { _, _ ->
+                SponsorBlockPrefs.setServer(SponsorBlockPrefs.DEFAULT_SERVER)
+                onChanged()
+            }
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 SponsorBlockPrefs.setServer(editText.text.toString())

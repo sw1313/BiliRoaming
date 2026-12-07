@@ -28,6 +28,19 @@
 
     <string name="story_diversion_settings_title">屏蔽竖屏导流入口选项</string>
     <string name="story_diversion_settings_summary">分项屏蔽竖屏流的导流入口与浮层：左下角标签、番剧上方大会员条、直播预约、非 WiFi 流量卡推广、购物车与广告浮层等，按需勾选</string>
+    <string name="live_room_dislike">不感兴趣</string>
+    <string name="live_group">直播</string>
+    <string name="live_room_dislike_title">直播间不感兴趣</string>
+    <string name="live_room_dislike_summary">在直播间菜单首位显示「不感兴趣」，提交成功后关闭菜单并滚动到下一间直播。</string>
+    <string name="story_foreground_group">竖屏前台播放</string>
+    <string name="story_foreground_prefetch_title">提前加载主推荐列表</string>
+    <string name="story_foreground_prefetch_summary">从首页进入竖屏视频后，提前准备约 16 条推荐，滑到末尾可重试加载。</string>
+    <string name="story_foreground_swipe_assist_title">连续滑动补偿</string>
+    <string name="story_foreground_swipe_assist_summary">快速连滑时按手势逐条翻页，短暂保留滑到列表末尾时的最后一次上滑。</string>
+    <string name="story_foreground_smooth_completion_title">连播时避免重播开头</string>
+    <string name="story_foreground_smooth_completion_summary">在竖屏自动连播模式下，播完保留最后一帧，直接滚动到下一条。</string>
+    <string name="story_foreground_cover_repair_title">修复前台封面遮挡</string>
+    <string name="story_foreground_cover_repair_summary">当前视频已出画面、封面仍挡在上方时，自动隐藏封面。</string>
     <string name="story_background_auto_next_title">后台自动连播</string>
     <string name="story_background_auto_next_summary">竖屏视频后台或息屏播放结束后，自动切到下一个视频</string>
     <string name="foreground_auto_next_title">前台自动连播</string>

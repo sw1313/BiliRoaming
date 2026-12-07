@@ -181,7 +181,63 @@ public final class StoryResumeRegressionTest {
         return player;
     }
 
+    @Test public void prefetchAndSwipeAssistAreIndependentAndOptIn() throws Exception {
+        com.bilibili.video.story.player.StoryPagerPlayer main = mainTabPlayer();
+        assertNull(call("mainRecommendationCheckIndex", 3, 5, 3));
+        call("settleStorySwipe", main, 3, main.V1(3), true, false, 100L, false);
+        assertEquals(3, main.D1());
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_PREFETCH, true);
+        assertEquals(3, call("mainRecommendationCheckIndex", 3, 5, 3));
+        call("settleStorySwipe", main, 3, main.V1(3), true, false, 200L, false);
+        assertEquals(3, main.D1());
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_PREFETCH, false);
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_SWIPE_ASSIST, true);
+        assertNull(call("mainRecommendationCheckIndex", 3, 5, 3));
+        call("settleStorySwipe", main, 3, main.V1(3), true, false, 300L, false);
+        assertEquals(4, main.D1());
+        call("settleStorySwipe", main, 4, main.V1(4), true, false, 400L, false);
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_SWIPE_ASSIST, false);
+        main.h1(Arrays.asList(new StoryDetail("BVnext", 6)));
+        call("consumePendingStorySwipe", 600L);
+        assertEquals(4, main.D1());
+    }
+
+    @Test public void forwardPreloadKeepsEnoughSuccessorsEvenDeepInTheSameFeed() throws Exception {
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_PREFETCH, true);
+        // Start at the last card and append three accepted recommendations at a time.
+        int index = 249;
+        int count = 250;
+        for (int i = 0; i < 6; i++) {
+            assertEquals(Math.max(index, count - 3), call("mainRecommendationCheckIndex", index, count, index));
+            count += 3;
+        }
+        assertNull(call("mainRecommendationCheckIndex", index, count, index));
+        assertEquals(count - 3, call("mainRecommendationCheckIndex", index + 3, count, index));
+        assertNull(call("mainRecommendationCheckIndex", index + 3, count, index + 4));
+        assertNull(call("mainRecommendationCheckIndex", 0, 0, 0));
+    }
+
+    @Test public void failedBatchCanBeRequestedAgainBySwipingAtTheSameTail() throws Exception {
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_PREFETCH, true);
+        com.bilibili.video.story.player.StoryPagerPlayer main = mainTabPlayer();
+        main.index = 4;
+        java.util.List<Object> requests = new java.util.ArrayList<>();
+        java.lang.reflect.Field field = hook.getClass().getDeclaredField("refillMainRecommendations");
+        field.setAccessible(true);
+        kotlin.jvm.functions.Function1<Object, kotlin.Unit> refill = owner -> {
+            requests.add(owner);
+            return kotlin.Unit.INSTANCE;
+        };
+        field.set(hook, refill);
+        for (long end : new long[]{2000L, 2300L, 4000L}) {
+            call("settleStorySwipe", main, 4, main.V1(4), true, false, end, false);
+        }
+        assertEquals(Arrays.asList(main, main), requests);
+        assertEquals(4, main.D1());
+    }
+
     @Test public void tailSwipeCompletesOnceAfterAppendWhilePreparing() throws Exception {
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_SWIPE_ASSIST, true);
         com.bilibili.video.story.player.StoryPagerPlayer main = mainTabPlayer();
         main.index = 4;
         main.story.state = 2;
@@ -198,6 +254,7 @@ public final class StoryResumeRegressionTest {
     }
 
     @Test public void staleOrReplacedTailDoesNotTurnThePage() throws Exception {
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_SWIPE_ASSIST, true);
         com.bilibili.video.story.player.StoryPagerPlayer main = mainTabPlayer();
         main.index = 4;
         call("settleStorySwipe", main, 4, main.V1(4), true, false, 100L, false);
@@ -213,6 +270,7 @@ public final class StoryResumeRegressionTest {
     }
 
     @Test public void firstSwipeCanFinishAfterTheEmptyPagerReceivesItsRows() throws Exception {
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_SWIPE_ASSIST, true);
         com.bilibili.video.story.player.StoryPagerPlayer main = mainTabPlayer();
         main.adapter.items.clear();
         main.index = 0;
@@ -724,6 +782,10 @@ public final class StoryResumeRegressionTest {
         java.lang.reflect.Field owner = hook.getClass().getDeclaredField("foregroundNonLoopStory");
         owner.setAccessible(true);
         owner.set(hook, player.story);
+        player.story.state = 6;
+        call("advanceCompletedForegroundStory", player.story);
+        assertEquals(0, player.autoScrollCalls);
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_SMOOTH_COMPLETION, true);
         player.story.state = 4;
         call("advanceCompletedForegroundStory", player.story);
         player.story.state = 6;
@@ -1251,6 +1313,10 @@ public final class StoryResumeRegressionTest {
         player.story.handler.hasCurrentMedia = true;
         player.story.position = 4200;
         Runnable check = (Runnable) call("createForegroundPlaybackRecoveryTask", player, 0);
+        player.story.playing = player.adapter.current;
+        check.run();
+        assertFalse(player.adapter.d1(0));
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_COVER_REPAIR, true);
         player.story.playing = new StoryDetail("BVpaused", 99);
         check.run();
         assertFalse(player.adapter.d1(0));
@@ -1262,6 +1328,11 @@ public final class StoryResumeRegressionTest {
         assertEquals(4200, player.story.position);
         assertEquals(0, player.story.seekCalls);
         assertEquals(0, player.playCalls);
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_COVER_REPAIR, false);
+        player.adapter.holder.coverHidden = false;
+        state.setPendingPostW2SurfaceRebind(true);
+        check.run();
+        assertTrue(player.adapter.d1(0));
     }
 
     private com.bilibili.video.story.player.StoryPagerPlayer armedPlayer() {

@@ -1,6 +1,7 @@
 package me.custom.biliextras.hook
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -21,6 +22,15 @@ import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoader) {
+    private var prefetchEnabled = false
+    private var swipeAssistEnabled = false
+    private var smoothCompletionEnabled = false
+    private var coverRepairEnabled = false
+    private val storyOptionListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, changed ->
+        if (changed == null) STORY_OPTIONS.forEach { setStoryOption(it, prefs.getBoolean(it, false)) }
+        else if (changed in STORY_OPTIONS) setStoryOption(changed, prefs.getBoolean(changed, false))
+    }
+
     private var nativeForegroundAutoScroll: Method? = null
     private var foregroundNonLoopStory: Any? = null
     private val completingForegroundPager = ThreadLocal<Any>()
@@ -31,6 +41,8 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     private var storyFlick: StoryFlick? = null
     private data class PendingStorySwipe(val owner: Any, val index: Int, val item: Any?, val deadline: Long)
     private var pendingStorySwipe: PendingStorySwipe? = null
+    private var refillMainRecommendations: ((Any) -> Unit)? = null
+    private var lastMainTailRetry = -LOAD_MORE_COOLDOWN_MS
     private var lastFlickOwnerId = 0
     private var lastFlickEnd = -1L
 
@@ -45,11 +57,17 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     )
 
     companion object {
+        const val KEY_PREFETCH = "story_foreground_prefetch"
+        const val KEY_SWIPE_ASSIST = "story_foreground_swipe_assist"
+        const val KEY_SMOOTH_COMPLETION = "story_foreground_smooth_completion"
+        const val KEY_COVER_REPAIR = "story_foreground_cover_repair"
+        private val STORY_OPTIONS = setOf(KEY_PREFETCH, KEY_SWIPE_ASSIST, KEY_SMOOTH_COMPLETION, KEY_COVER_REPAIR)
         const val PREF_KEY = "story_background_auto_next"
         const val MEDIA_BUTTON_KEY = "media_button_control"
         const val POLL_INTERVAL_MS = 500L
         const val END_THRESHOLD_MS = 800L
         const val NEXT_COOLDOWN_MS = 3_000L
+        private const val MAIN_FEED_LOOKAHEAD = 16
         const val LOAD_MORE_COOLDOWN_MS = 1_500L
 
         /** Minimum position before seeding official f208480t for bg engine-ahead F2 catch-up. */
@@ -406,8 +424,37 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         }
     }
 
+    private fun setStoryOption(key: String, enabled: Boolean) {
+        when (key) {
+            KEY_PREFETCH -> {
+                prefetchEnabled = enabled
+                if (enabled) currentVisibleStoryPlayer()?.let { refillMainRecommendations?.invoke(it) }
+            }
+            KEY_SWIPE_ASSIST -> {
+                swipeAssistEnabled = enabled
+                if (!enabled) {
+                    pendingStorySwipe = null
+                    storyFlick = null
+                    lastFlickEnd = -1L
+                    lastFlickOwnerId = 0
+                }
+            }
+            KEY_SMOOTH_COMPLETION -> {
+                if (smoothCompletionEnabled == enabled) return
+                smoothCompletionEnabled = enabled
+                if (!activityPaused && !isInBackground) {
+                    (foregroundNonLoopStory ?: currentVisibleStoryPlayer()?.innerStoryPlayer())?.let { armForegroundAutoScroll(it) }
+                }
+            }
+            KEY_COVER_REPAIR -> coverRepairEnabled = enabled
+        }
+    }
+
     override fun startHook() {
         liveInstance = this
+        val prefs = ePrefs
+        prefs.registerOnSharedPreferenceChangeListener(storyOptionListener)
+        STORY_OPTIONS.forEach { setStoryOption(it, prefs.getBoolean(it, false)) }
         hookRelatedVideoDataWrapper()
         hookCancelCheck()
         hookStoryVideoActivityTab()
@@ -877,43 +924,65 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         return retained >= 0 && index != retained && mainTabRestoreOwner !== this
     }
 
+    private fun mainRecommendationCheckIndex(index: Int, count: Int, previousIndex: Int): Int? {
+        if (!prefetchEnabled || index !in 0 until count || index < previousIndex || count - index - 1 >= MAIN_FEED_LOOKAHEAD) return null
+        // wr uses this argument to test its last-three-rows window. Never report a synthetic tail.
+        return maxOf(index, count - 3)
+    }
+
     private fun hookMainTabRetention() {
         val mainClass = runCatching { mClassLoader.loadClass(HOST_MAIN) }.getOrNull() ?: return
         fun player(host: Any): Any? = mainClass.declaredFields.firstOrNull {
             it.type.name == "com.bilibili.video.story.player.StoryPagerPlayer"
         }?.apply { isAccessible = true }?.get(host)
-        // The default recommendation loader returns small batches. Start its normal forward
-        // request with six cards left; the loader itself coalesces in-flight requests.
         val loaderField = mainClass.declaredFields.firstOrNull {
             it.type.name == "com.bilibili.video.story.StoryVideoLoader"
         }?.apply { isAccessible = true }
         val previousIndex = runCatching { mainClass.getDeclaredField("s").apply { isAccessible = true } }.getOrNull()
-        mainClass.declaredMethods.firstOrNull { it.name == "wr" &&
-            it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType)) }?.hookMethod { chain ->
-            val index = chain.args[0] as Int
-            val host = chain.thisObject
-            val pager = player(host)
-            if (!activityPaused && !isInBackground && pager != null && currentVisibleStoryPlayer() === pager &&
-                loaderField != null && loaderField.get(host)?.javaClass == loaderField.type &&
-                previousIndex != null && index >= previousIndex.getInt(host)
-            ) {
-                val count = pager.officialFeedCountReady()
-                if (index >= 0 && count - 1 - index in 3..6) {
-                    // wr uses this argument only for its preload window and end-of-list reporting.
-                    // The first index inside that window keeps all native request guards in place.
-                    return@hookMethod chain.proceed(arrayOf(count - 3))
-                }
+        val pageCheck = mainClass.declaredMethods.firstOrNull { it.name == "wr" &&
+            it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType)) }?.apply { isAccessible = true }
+        if (loaderField != null && previousIndex != null && pageCheck != null) {
+            fun checkIndex(host: Any, pager: Any, index: Int): Int? {
+                if (isInBackground || activityPaused || currentVisibleStoryPlayer() !== pager ||
+                    loaderField.get(host)?.javaClass != loaderField.type) return null
+                return mainRecommendationCheckIndex(index, pager.officialFeedCountReady(), previousIndex.getInt(host))
             }
-            chain.proceed()
+            pageCheck.hookMethod { chain ->
+                if (!prefetchEnabled) return@hookMethod chain.proceed()
+                val index = chain.args[0] as Int
+                val host = chain.thisObject
+                val target = player(host)?.let { checkIndex(host, it, index) }
+                if (target != null && target > index) chain.proceed(arrayOf(target)) else chain.proceed()
+            }
+            fun refill(pager: Any) {
+                val host = pager.storyPagerHost() ?: return
+                if (!mainClass.isInstance(host) || player(host) !== pager) return
+                val index = pager.invokeIntGetter("D1") ?: return
+                val target = checkIndex(host, pager, index) ?: return
+                // wr retains the client's initial-load, pagination and in-flight checks.
+                pageCheck.invoke(host, target)
+            }
+            refillMainRecommendations = { pager -> runCatching { refill(pager) }.onFailure { Log.e(it) } }
         }
         mainClass.declaredMethods.firstOrNull {
             it.name == "Bq" && Modifier.isStatic(it.modifiers) && it.parameterCount == 6 &&
                 it.parameterTypes[1] == mainClass && it.parameterTypes[5] == List::class.java
         }?.hookMethod { chain ->
             val incoming = chain.args[5] as? List<*> ?: return@hookMethod chain.proceed()
-            if (chain.args[0] != true || incoming.isEmpty()) return@hookMethod chain.proceed()
+            if (incoming.isEmpty() || (chain.args[0] != true && !prefetchEnabled)) return@hookMethod chain.proceed()
             val fragment = chain.args[1] ?: return@hookMethod chain.proceed()
             val pager = player(fragment) ?: return@hookMethod chain.proceed()
+            fun applyResponse(args: Array<Any?>? = null): Any? {
+                val count = if (prefetchEnabled) pager.officialFeedCountReady() else -1
+                val result = if (args == null) chain.proceed() else chain.proceed(args)
+                // Measure accepted rows after filtering. The native loader clears its in-flight
+                // flag after this response returns, so dispatch the next check on the main queue.
+                if (count >= 0 && pager.officialFeedCountReady() > count && currentVisibleStoryPlayer() === pager) {
+                    mainHandler.post { refillMainRecommendations?.invoke(pager) }
+                }
+                return result
+            }
+            if (chain.args[0] != true) return@hookMethod applyResponse()
             // Bq reports a missing video and pauses before issuing W2. Reject the stale batch here.
             if (pager.shouldBlockInitialMainFeedResponse(incoming)) {
                 pager.restoreRetainedMainTabIfNeeded()
@@ -927,18 +996,18 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
                 it.name == "r" && it.type == Boolean::class.javaPrimitiveType
             }?.apply { isAccessible = true }?.getBoolean(fragment) == true
             if (!firstRequest || activityPaused || isInBackground || visibleSessionHost() != HOST_MAIN) {
-                return@hookMethod chain.proceed()
+                return@hookMethod applyResponse()
             }
             fun stringField(name: String): String? = fragment.javaClass.declaredFields.firstOrNull {
                 it.name == name && it.type == String::class.java
             }?.apply { isAccessible = true }?.get(fragment) as? String
             val ordered = preserveMainEntryVideo(incoming, pager.storyItemAt(0),
                 stringField("o")?.toLongOrNull() ?: 0L, stringField("q"), stringField("p")?.toLongOrNull() ?: 0L)
-                ?: return@hookMethod chain.proceed()
+                ?: return@hookMethod applyResponse()
             Log.trace { "StoryAutoNext: kept requested first story card in entry response" }
             val args = chain.args.toTypedArray()
             args[5] = ordered
-            chain.proceed(args)
+            applyResponse(args)
         }
         val switchClass = runCatching { mClassLoader.loadClass("com.bilibili.video.story.b") }.getOrNull() ?: return
         mainClass.hookMethod("n8", String::class.java, switchClass) { chain ->
@@ -1439,6 +1508,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
                 MotionEvent.ACTION_DOWN -> {
                     pendingStorySwipe = null
                     if (!activityPaused && !isInBackground && pausedResumeIdentity != null) clearPausedResumeIntent("user-touch")
+                    if (!swipeAssistEnabled && !prefetchEnabled) return@hookMethod chain.proceed()
                     val owner = currentVisibleStoryPlayer()
                     val height = (chain.thisObject as? android.app.Activity)?.window?.decorView?.height ?: 0
                     storyFlick = if (!activityPaused && !isInBackground && owner != null && height > 0) {
@@ -2940,18 +3010,25 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         holderClass.declaredMethods.firstOrNull { method ->
             method.name == "G1" && method.parameterTypes.singleOrNull()?.name == "com.bilibili.video.story.StoryDetail"
         }?.hookMethod { chain ->
+            if (!coverRepairEnabled) return@hookMethod chain.proceed()
             val result = chain.proceed()
             val item = chain.args.firstOrNull()
             val pager = currentVisibleStoryPlayer()
             if (item != null && pager != null && !activityPaused && !isInBackground) {
                 val index = pager.invokeIntGetter("D1") ?: -1
                 if (pager.storyItemAt(index) === item) mainHandler.post {
-                    if (currentVisibleStoryPlayer() === pager && pager.invokeIntGetter("D1") == index &&
+                    if (coverRepairEnabled && currentVisibleStoryPlayer() === pager && pager.invokeIntGetter("D1") == index &&
                         pager.storyItemAt(index) === item
                     ) pager.restoreCurrentHolderRenderNotification()
                 }
             }
             result
+        }
+    }
+
+    private fun Any.restoreCoverAfterPlaybackBind() {
+        if (coverRepairEnabled || officialX2RebindInProgress || isForegroundSeekHandoffActive()) {
+            restoreCurrentHolderRenderNotification()
         }
     }
 
@@ -3170,7 +3247,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
                 !identitiesMatch(player.storyIdentityAt(index), identity)
             ) return@Runnable
             val position = if (player.shouldRetainPausedResume()) pausedResumePositionMs else -1L
-            player.restoreCurrentHolderRenderNotification()
+            player.restoreCoverAfterPlaybackBind()
             player.reloadUnpreparedPlayableItem(index, position)
         }
     }
@@ -3767,7 +3844,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
 
     /** Leave the decoder on its last frame while the native pager scrolls to the next item. */
     private fun foregroundAutoScrollPager(story: Any): Any? {
-        if (nativeForegroundAutoScroll == null || activityPaused || isInBackground) return null
+        if (!smoothCompletionEnabled || nativeForegroundAutoScroll == null || activityPaused || isInBackground) return null
         val pager = currentVisibleStoryPlayer() ?: return null
         if (pager.innerStoryPlayer() !== story || pager.readOfficialPagerStateQ() != 3 ||
             pager.readOfficialPlayMode() != 1) return null
@@ -3932,12 +4009,18 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         if (target !in 0 until count) {
             if (forward && ((current == index && index == count - 1) ||
                     (awaitingFirstRow && count <= 0 && current in -1..0))) {
-                pendingStorySwipe = PendingStorySwipe(owner, index, item, endTime + 1500L)
+                if (swipeAssistEnabled) pendingStorySwipe = PendingStorySwipe(owner, index, item, endTime + 1500L)
+                // An empty or failed batch does not select another page and therefore cannot
+                // trigger wr again. A new forward gesture at the actual tail can retry it.
+                if (prefetchEnabled && count > 0 && owner.isMainFeedStoryPlayer() && endTime - lastMainTailRetry >= LOAD_MORE_COOLDOWN_MS) {
+                    lastMainTailRetry = endTime
+                    refillMainRecommendations?.invoke(owner)
+                }
             }
             return
         }
         // A native drag that already crossed several cards owns its actual destination.
-        if (current != target && current != index) return
+        if (!swipeAssistEnabled || (current != target && current != index)) return
         lastFlickOwnerId = System.identityHashCode(owner)
         lastFlickEnd = endTime
         if (current != target || (consecutive && owner.readOfficialPagerScrollState() != 0)) {
@@ -4241,7 +4324,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
                     !player.isRenderAttachedToCurrentHolder()
                 ) player.clearOfficialAdapterPlayingMarkerIfNeeded()
                 val result = chain.proceed()
-                player.restoreCurrentHolderRenderNotification()
+                player.restoreCoverAfterPlaybackBind()
                 player.hideStaleEmptyFeedPlaceholder()
                 player.scheduleForegroundPlaybackRecovery()
                 result

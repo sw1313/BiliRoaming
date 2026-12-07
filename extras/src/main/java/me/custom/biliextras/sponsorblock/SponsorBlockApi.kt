@@ -5,6 +5,7 @@ import me.custom.biliextras.utils.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URLEncoder
@@ -20,38 +21,70 @@ object SponsorBlockApi {
         bvid: String,
         cid: Long,
         categories: Set<String>,
+        server: String = SponsorBlockPrefs.server,
     ): Result<List<SponsorSegment>> = runCatching {
         val query = buildString {
             append("videoID=").append(bvid.urlEncode())
             append("&cid=").append(cid)
         }
-        val response = getWithRetry("${SponsorBlockPrefs.server}/api/skipSegments?$query")
-        if (response.code == 404) {
-            SponsorBlockPrefs.setStatus("正常，无片段")
-            return@runCatching emptyList()
-        }
-        check(response.code == 200) { "HTTP ${response.code}: ${response.body.take(120)}" }
-        SponsorBlockPrefs.setStatus("正常")
-        val array = JSONArray(response.body)
-        buildList {
-            for (i in 0 until array.length()) {
-                val segment = SponsorSegment.fromJson(array.getJSONObject(i)) ?: continue
-                if (segment.actionType == "skip") add(segment)
-            }
-        }
+        val path = "/api/skipSegments?$query"
+        val (node, segments) = querySegments(server, path)
+        val status = if (segments.isEmpty()) "正常，无片段" else "正常"
+        SponsorBlockPrefs.setStatus(if (node == server) status else "$status（备用主站）")
+        segments
     }.onFailure {
         SponsorBlockPrefs.setStatus("异常：${it.message}")
         Log.w { "SponsorBlock API failed: ${it.message}" }
     }
 
     fun checkStatus(): Result<Boolean> = runCatching {
-        val response = getWithRetry("${SponsorBlockPrefs.server}/api/status/uptime")
-        val ok = response.code == 200
-        SponsorBlockPrefs.setStatus(if (ok) "正常" else "异常：HTTP ${response.code}")
-        ok
+        val server = SponsorBlockPrefs.server
+        val node = readFromServer(server, "/api/status/uptime") { response ->
+            check(response.code == 200) { "HTTP ${response.code}" }
+            check(response.body.trim().toDoubleOrNull() != null) { "服务器返回了无效的运行时长" }
+        }.first
+        SponsorBlockPrefs.setStatus(if (node == server) "正常" else "正常（备用主站）")
+        true
     }.onFailure {
         SponsorBlockPrefs.setStatus("异常：${it.message}")
         Log.w { "SponsorBlock status failed: ${it.message}" }
+    }
+
+    private fun querySegments(server: String, path: String): Pair<String, List<SponsorSegment>> =
+        readFromServer(server, path) { response ->
+            // Compatible older nodes return 404 for an unmarked video. An HTML error page
+            // means the API itself is missing or blocked.
+            if (response.code == 404 && !response.body.trimStart().startsWith("<")) return@readFromServer emptyList()
+            check(response.code == 200) { "HTTP ${response.code}" }
+            val array = JSONArray(response.body)
+            buildList {
+                for (i in 0 until array.length()) {
+                    val segment = SponsorSegment.fromJson(array.getJSONObject(i)) ?: continue
+                    if (segment.actionType == "skip") add(segment)
+                }
+            }
+        }
+
+    /** Only anonymous reads on the bundled main node may fall back to the second primary. */
+    private fun <T> readFromServer(server: String, path: String, decode: (HttpResponse) -> T): Pair<String, T> {
+        if (server != SponsorBlockPrefs.DEFAULT_SERVER) return server to decode(getWithRetry("$server$path"))
+        val request = runCatching { get("$server$path", connectTimeoutMs = 4_000, readTimeoutMs = 6_000) }
+        val response = request.getOrNull()
+        if (response != null && response.code in 400..499 && response.code != 404) {
+            return server to decode(response)
+        }
+        return request.mapCatching(decode).fold(
+            onSuccess = { server to it },
+            onFailure = { primaryError ->
+                val backup = SponsorBlockPrefs.FALLBACK_SERVER
+                Log.trace { "SponsorBlock primary read failed: ${primaryError.message}; trying backup" }
+                try {
+                    backup to decode(get("$backup$path"))
+                } catch (backupError: Exception) {
+                    throw IOException("主站：${primaryError.message}；备用主站：${backupError.message}", backupError)
+                }
+            },
+        )
     }
 
     fun userInfo(): Result<String> = runCatching {
@@ -176,11 +209,15 @@ object SponsorBlockApi {
         throw lastError ?: IllegalStateException("request failed")
     }
 
-    private fun get(url: String): HttpResponse {
+    private fun get(
+        url: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): HttpResponse {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             setRequestProperty("origin", "BiliExtras")
             setRequestProperty("x-ext-version", BuildConfig.VERSION_NAME)
             setRequestProperty("user-agent", "BiliExtras/${BuildConfig.VERSION_NAME}")

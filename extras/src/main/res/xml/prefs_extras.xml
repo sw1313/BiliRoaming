@@ -67,6 +67,40 @@
             android:title="@string/block_charging_video_log_title" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="@string/story_foreground_group">
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="story_foreground_prefetch"
+            android:summary="@string/story_foreground_prefetch_summary"
+            android:title="@string/story_foreground_prefetch_title" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="story_foreground_swipe_assist"
+            android:summary="@string/story_foreground_swipe_assist_summary"
+            android:title="@string/story_foreground_swipe_assist_title" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="story_foreground_smooth_completion"
+            android:summary="@string/story_foreground_smooth_completion_summary"
+            android:title="@string/story_foreground_smooth_completion_title" />
+
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="story_foreground_cover_repair"
+            android:summary="@string/story_foreground_cover_repair_summary"
+            android:title="@string/story_foreground_cover_repair_title" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="@string/live_group">
+        <SwitchPreference
+            android:defaultValue="false"
+            android:key="live_room_dislike"
+            android:summary="@string/live_room_dislike_summary"
+            android:title="@string/live_room_dislike_title" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="@string/misc_group">
         <SwitchPreference
             android:defaultValue="true"
