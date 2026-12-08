@@ -802,6 +802,50 @@ public final class StoryResumeRegressionTest {
         assertEquals(4, player.index);
     }
 
+    @Test public void completionWaitsOnTheLastFrameUntilTheNextRowArrives() throws Exception {
+        com.bilibili.video.story.player.StoryPagerPlayer player = mainTabPlayer();
+        StoryDetail next = player.adapter.items.remove(4);
+        enableForegroundCompletion(player);
+        assertSame(player, call("foregroundAutoScrollPager", player.story));
+        player.story.state = 6;
+
+        call("advanceCompletedForegroundStory", player.story);
+        assertEquals(3, player.index);
+        assertEquals(0, player.autoScrollCalls);
+
+        player.adapter.items.add(next);
+        call("retryForegroundCompletion", player);
+        call("retryForegroundCompletion", player);
+        assertEquals(4, player.index);
+        assertEquals(1, player.autoScrollCalls);
+    }
+
+    @Test public void manualPageChangeCancelsCompletionBeforeDelayedRowsArrive() throws Exception {
+        com.bilibili.video.story.player.StoryPagerPlayer player = mainTabPlayer();
+        StoryDetail next = player.adapter.items.remove(4);
+        enableForegroundCompletion(player);
+        player.story.state = 6;
+        call("advanceCompletedForegroundStory", player.story);
+
+        player.index = 2;
+        player.adapter.items.add(next);
+        call("retryForegroundCompletion", player);
+        assertEquals(2, player.index);
+        player.index = 3;
+        call("retryForegroundCompletion", player);
+        assertEquals(0, player.autoScrollCalls);
+    }
+
+    private void enableForegroundCompletion(com.bilibili.video.story.player.StoryPagerPlayer player)
+        throws Exception {
+        Method scroll = player.getClass().getDeclaredMethod("j1");
+        scroll.setAccessible(true);
+        java.lang.reflect.Field method = hook.getClass().getDeclaredField("nativeForegroundAutoScroll");
+        method.setAccessible(true);
+        method.set(hook, scroll);
+        call("setStoryOption", StoryBackgroundAutoNextHook.KEY_SMOOTH_COMPLETION, true);
+    }
+
     @Test public void unpreparedCoreReloadsOnlyTheCurrentResourceAndRetainsSavedPausePosition() throws Exception {
         com.bilibili.video.story.player.StoryPagerPlayer player = pausedPlayer(5);
         player.story.position = 23000;

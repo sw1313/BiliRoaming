@@ -34,6 +34,11 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     private var nativeForegroundAutoScroll: Method? = null
     private var foregroundNonLoopStory: Any? = null
     private val completingForegroundPager = ThreadLocal<Any>()
+    private data class ForegroundCompletion(
+        val pager: Any, val story: Any, val index: Int, val identity: String,
+        var requestedMore: Boolean = false,
+    )
+    private var foregroundCompletion: ForegroundCompletion? = null
     private data class StoryFlick(
         val owner: Any, val index: Int, val item: Any?, val x: Float, val y: Float, val height: Int,
         val consecutive: Boolean, val awaitingFirstRow: Boolean, var dragging: Boolean = false,
@@ -442,6 +447,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             KEY_SMOOTH_COMPLETION -> {
                 if (smoothCompletionEnabled == enabled) return
                 smoothCompletionEnabled = enabled
+                if (!enabled) foregroundCompletion = null
                 if (!activityPaused && !isInBackground) {
                     (foregroundNonLoopStory ?: currentVisibleStoryPlayer()?.innerStoryPlayer())?.let { armForegroundAutoScroll(it) }
                 }
@@ -1382,6 +1388,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     /** Drop stale companion state only when StoryVideoActivity is finishing — not lock-screen recreate. */
     private fun resetStorySessionOnActivityBoundary(reason: String) {
         clearRetainedMainTab(reason)
+        foregroundCompletion = null
         foregroundMetadataHealGeneration++
         clearPausedResumeIntent("activity-boundary")
         isInBackground = false
@@ -1547,6 +1554,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         }
         activityClass.hookMethod("onPause") { chain ->
             pendingStorySwipe = null
+            foregroundCompletion = null
             storyFlick = null
             lastFlickEnd = -1L
             lastFlickOwnerId = 0
@@ -1560,6 +1568,11 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             }
             syncVisibleOuterTabFromActivity(chain.thisObject)
             chain.proceed()
+        }
+        activityClass.hookMethod("onWindowFocusChanged", Boolean::class.javaPrimitiveType!!) { chain ->
+            val result = chain.proceed()
+            if (chain.args[0] == true) currentVisibleStoryPlayer()?.retryForegroundCompletion()
+            result
         }
         activityClass.hookMethod("onResume") { chain ->
             val wasBackgroundResume = activityPaused || isInBackground ||
@@ -3825,7 +3838,11 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             // Delayed lifecycle resumes can arrive after w2's handoff ended. Only real input
             // releases the pause intent, rather than treating a PLAYING callback as user intent.
             if (pausedOwner != null && (state == 3 || state == 4)) story.pauseRetainedResumeIfReady()
-            if (state == 4) armForegroundAutoScroll(story)
+            if (state == 3 || state == 4) {
+                // A manual replay or the next source replaces the previous completion.
+                if (foregroundCompletion?.story === story) foregroundCompletion = null
+                armForegroundAutoScroll(story)
+            }
             if (state == 6) advanceCompletedForegroundStory(story)
             if ((state == 4 || state == 5) && !activityPaused && !isInBackground) {
                 currentVisibleStoryPlayer()?.takeIf { it.innerStoryPlayer() === story }
@@ -3852,7 +3869,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
         if (layout.name != "VERTICAL_FULLSCREEN" ||
             pager.javaClass.cachedStoryMethod("Q1")?.invoke(pager) != null) return null
         val index = pager.invokeIntGetter("D1") ?: return null
-        return pager.takeIf { index >= 0 && index + 1 < pager.officialFeedCountReady() }
+        return pager.takeIf { index in 0 until pager.officialFeedCountReady() }
     }
 
     private fun armForegroundAutoScroll(story: Any) {
@@ -3865,18 +3882,68 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     }
 
     private fun advanceCompletedForegroundStory(story: Any) {
-        if (foregroundNonLoopStory !== story) return
+        if (story.invokeIntGetter("getState") != 6) return
         val pager = foregroundAutoScrollPager(story) ?: return
         val index = pager.invokeIntGetter("D1") ?: return
-        if (pager.readOfficialPagerScrollState() != 0 || story.invokeIntGetter("getState") != 6 ||
-            !identitiesMatch(pager.storyIdentityAt(index), pager.captureEnginePlayingIdentity())) return
-        completingForegroundPager.set(pager)
+        val identity = pager.storyIdentityAt(index) ?: return
+        if (!identitiesMatch(identity, pager.captureEnginePlayingIdentity())) return
+        val pending = foregroundCompletion
+        if (pending == null || pending.pager !== pager || pending.story !== story ||
+            pending.index != index || pending.identity != identity
+        ) foregroundCompletion = ForegroundCompletion(pager, story, index, identity)
+        pager.retryForegroundCompletion()
+    }
+
+    private fun Any.retryForegroundCompletion() {
+        val pending = foregroundCompletion ?: return
+        if (pending.pager !== this || completingForegroundPager.get() === this) return
+        val index = invokeIntGetter("D1")
+        if (foregroundAutoScrollPager(pending.story) !== this || index != pending.index ||
+            pending.story.invokeIntGetter("getState") != 6 ||
+            !identitiesMatch(storyIdentityAt(pending.index), pending.identity) ||
+            !identitiesMatch(captureEnginePlayingIdentity(), pending.identity)
+        ) {
+            foregroundCompletion = null
+            return
+        }
+        if (readOfficialPagerScrollState() != 0) return
+        if (pending.index + 1 >= officialFeedCountReady()) {
+            if (!pending.requestedMore) {
+                pending.requestedMore = true
+                requestForegroundCompletionRows(pending.index)
+                Log.trace { "StoryAutoNext: waiting at completed story index=${pending.index} for the next row" }
+            }
+            return
+        }
+        completingForegroundPager.set(this)
         try {
-            nativeForegroundAutoScroll?.invoke(pager)
+            nativeForegroundAutoScroll?.invoke(this)
         } finally {
             completingForegroundPager.remove()
         }
-        Log.trace { "StoryAutoNext: foreground completion index=$index next=${pager.invokeIntGetter("D1")}" }
+        val next = invokeIntGetter("D1")
+        if (next != pending.index) {
+            if (foregroundCompletion === pending) foregroundCompletion = null
+            Log.trace { "StoryAutoNext: foreground completion index=${pending.index} next=$next" }
+        }
+    }
+
+    private fun Any.requestForegroundCompletionRows(index: Int) {
+        val host = storyPagerHost() ?: return
+        runCatching {
+            when (host.javaClass.name) {
+                HOST_MAIN -> host.javaClass.getDeclaredMethod("wr", Int::class.javaPrimitiveType)
+                    .apply { isAccessible = true }.invoke(host, index)
+                HOST_SPACE -> {
+                    val loader = host.javaClass.declaredFields
+                        .firstOrNull { it.type.name == "com.bilibili.video.story.space.j" }
+                        ?.apply { isAccessible = true }?.get(host) ?: return@runCatching
+                    if (loader.javaClass.getMethod("c").invoke(loader) != true) return@runCatching
+                    host.javaClass.declaredMethods.firstOrNull { it.name == "Cq" && it.parameterCount == 7 }
+                        ?.apply { isAccessible = true }?.invoke(host, false, true, false, false, null, null, null)
+                }
+            }
+        }.onFailure { Log.e(it) }
     }
 
     private fun hookStoryPlayerLooping() {
@@ -3965,6 +4032,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
             }
             val result = chain.proceed()
             if (chain.args[0] == 0 && !activityPaused && !isInBackground) {
+                owner?.retryForegroundCompletion()
                 owner?.scheduleForegroundMetadataHeal("pager-idle")
                 owner?.scheduleForegroundPlaybackRecovery()
             }
@@ -3975,6 +4043,7 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
                 ?.also { it.isAccessible = true }?.get(chain.thisObject)
             val index = chain.args[0] as Int
             pendingStorySwipe?.let { if (it.owner === owner && it.index != index) pendingStorySwipe = null }
+            foregroundCompletion?.let { if (it.pager === owner && it.index != index) foregroundCompletion = null }
             owner?.prepareRetainedMainSelection(index)
             val result = chain.proceed()
             if (!activityPaused && !isInBackground) {
@@ -4035,10 +4104,12 @@ class StoryBackgroundAutoNextHook(classLoader: ClassLoader) : BaseHook(classLoad
     }
 
     private fun Any.onStorySwipeRowsChanged() {
-        val swipe = pendingStorySwipe ?: return
-        if (swipe.owner !== this) return
+        val swipe = pendingStorySwipe?.takeIf { it.owner === this }
+        val completion = foregroundCompletion?.takeIf { it.pager === this }
+        if (swipe == null && completion == null) return
         mainHandler.post {
-            if (pendingStorySwipe === swipe) consumePendingStorySwipe(android.os.SystemClock.uptimeMillis())
+            if (swipe != null && pendingStorySwipe === swipe) consumePendingStorySwipe(android.os.SystemClock.uptimeMillis())
+            if (completion != null && foregroundCompletion === completion) retryForegroundCompletion()
         }
     }
 
