@@ -99,13 +99,14 @@ object SponsorBlockSettingsSubMenu {
             rows.add(
                 factory.createActionRow(
                     title = category.title,
-                    icon = "skip-beginning-end-line@500",
+                    icon = "",
                     subtitle = SponsorBlockPrefs.modeOf(category.id).title,
                     withArrow = true,
                     videoSettingType = nextType(),
                     actionId = SponsorBlockMenuActionHandler.ACTION_OPEN_CATEGORY,
                     context = context,
                     segmentIndex = index,
+                    previewColor = SponsorBlockPrefs.colorOf(category.id),
                 ),
             )
         }

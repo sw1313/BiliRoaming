@@ -147,6 +147,13 @@ object SponsorBlockState {
         lastPositionUpdateTimeMs = now
     }
 
+    fun refreshColors() {
+        segments.replaceAll { it.copy(color = SponsorBlockPrefs.colorOf(it.category)) }
+        cachedSegmentViews = null
+        version.incrementAndGet()
+        notifyChanged()
+    }
+
     fun segmentViews(): List<SegmentView> {
         val v = version.get()
         val cached = cachedSegmentViews

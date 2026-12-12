@@ -19,6 +19,9 @@ data class SponsorSegment(
     val endMs: Long
         get() = kotlin.math.round(end * 1000).toLong().coerceAtLeast(startMs)
 
+    internal val skipKey: String
+        get() = uuid.ifBlank { "$category:$start:$end" }
+
     companion object {
         fun fromJson(obj: JSONObject): SponsorSegment? {
             val segment = obj.optJSONArray("segment") ?: return null

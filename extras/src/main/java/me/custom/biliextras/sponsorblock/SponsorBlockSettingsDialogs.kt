@@ -2,7 +2,11 @@ package me.custom.biliextras.sponsorblock
 
 import android.app.AlertDialog
 import android.content.Context
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import android.widget.EditText
+import android.widget.TextView
 import kotlin.concurrent.thread
 
 object SponsorBlockSettingsDialogs {
@@ -72,12 +76,22 @@ object SponsorBlockSettingsDialogs {
 
     fun showCategory(context: Context, category: SponsorBlockCategory.Category, onChanged: () -> Unit = {}) {
         val items = arrayOf("跳过模式", "设置颜色", "重置颜色", category.description)
-        AlertDialog.Builder(context)
+        val builder = AlertDialog.Builder(context)
+        val rows = object : ArrayAdapter<String>(builder.context, android.R.layout.simple_list_item_1, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                return (super.getView(position, convertView, parent) as TextView).apply {
+                    val swatch = if (position == 1) colorSwatch(context, SponsorBlockPrefs.colorOf(category.id)) else null
+                    compoundDrawablePadding = (8 * resources.displayMetrics.density).toInt()
+                    setCompoundDrawablesRelative(swatch, null, null, null)
+                }
+            }
+        }
+        builder
             .setTitle(category.title)
-            .setItems(items) { _, which ->
+            .setAdapter(rows) { _, which ->
                 when (which) {
                     0 -> showCategoryMode(context, category, onChanged)
-                    1 -> showCategoryColor(context, category, onChanged)
+                    1 -> SponsorBlockColorPicker.show(context, category, onChanged)
                     2 -> {
                         SponsorBlockPrefs.resetColor(category.id)
                         onChanged()
@@ -117,34 +131,4 @@ object SponsorBlockSettingsDialogs {
             .show()
     }
 
-    private fun showCategoryColor(
-        context: Context,
-        category: SponsorBlockCategory.Category,
-        onChanged: () -> Unit,
-    ) {
-        val colors = intArrayOf(
-            category.defaultColor,
-            0xFF00D400.toInt(),
-            0xFFFFFF00.toInt(),
-            0xFFCC00FF.toInt(),
-            0xFF00FFFF.toInt(),
-            0xFF008FD6.toInt(),
-            0xFFFF1684.toInt(),
-            0xFFFF9900.toInt(),
-            0xFF7300FF.toInt(),
-            0xFF222222.toInt(),
-        ).distinct().toIntArray()
-        AlertDialog.Builder(context)
-            .setTitle("${category.shortTitle} 颜色")
-            .setItems(colors.map { "#${it.toHexColor()}" }.toTypedArray()) { dialog, which ->
-                SponsorBlockPrefs.setColor(category.id, colors[which])
-                dialog.dismiss()
-                onChanged()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun Int.toHexColor(): String =
-        Integer.toHexString(this).padStart(8, '0').takeLast(6).uppercase()
 }

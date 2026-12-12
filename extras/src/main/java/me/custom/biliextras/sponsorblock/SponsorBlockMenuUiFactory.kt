@@ -1,11 +1,14 @@
 package me.custom.biliextras.sponsorblock
 
 import android.content.Context
+import android.view.View
+import android.widget.TextView
 import me.custom.biliextras.playback.PlaybackMenuActionHandler
 import me.custom.biliextras.utils.Log
 import me.custom.biliextras.utils.from
 import java.lang.reflect.Constructor
 import java.lang.reflect.Modifier
+import java.lang.reflect.Proxy
 import java.util.concurrent.ConcurrentHashMap
 
 class SponsorBlockMenuUiFactory private constructor(private val classLoader: ClassLoader) {
@@ -255,6 +258,7 @@ class SponsorBlockMenuUiFactory private constructor(private val classLoader: Cla
         voteType: Int? = null,
         onClickOverride: Any? = null,
         fullscreenInline: Boolean = false,
+        previewColor: Int? = null,
     ): Any {
         val boolFlow = mutableStateFlow(true)
         val textFlow = mutableStateFlow(subtitle)
@@ -297,7 +301,30 @@ class SponsorBlockMenuUiFactory private constructor(private val classLoader: Cla
             null,
         )
         val row = descriptionComponentClass!!.getConstructor(argsClass).newInstance(args)
-        return wrapRunningComponent(row)
+        return wrapRunningComponent(if (previewColor == null) row else withColorSwatch(row, previewColor))
+    }
+
+    private fun withColorSwatch(row: Any, color: Int): Any {
+        val type = runningUiComponentClass!!.primaryConstructor().parameterTypes[0]
+        return Proxy.newProxyInstance(classLoader, arrayOf(type)) { self, method, args ->
+            when (method.name) {
+                "viewReusingKey" -> "SponsorBlockCategoryRow"
+                "hashCode" -> System.identityHashCode(self)
+                "equals" -> self === args?.get(0)
+                "b" -> {
+                    val result = method.invoke(row, *args!!)
+                    val entry = args[0]
+                    val root = entry.javaClass.getMethod("getRoot").invoke(entry) as View
+                    val titleId = root.resources.getIdentifier("title", "id", root.context.packageName)
+                    root.findViewById<TextView>(titleId)?.apply {
+                        compoundDrawablePadding = (8 * resources.displayMetrics.density).toInt()
+                        setCompoundDrawablesRelative(colorSwatch(context, color), null, null, null)
+                    }
+                    result
+                }
+                else -> method.invoke(row, *args.orEmpty())
+            }
+        }
     }
 
     fun createSubmitActionRow(

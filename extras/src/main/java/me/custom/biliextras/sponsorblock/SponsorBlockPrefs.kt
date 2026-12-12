@@ -102,10 +102,12 @@ object SponsorBlockPrefs {
 
     fun setColor(category: String, color: Int) {
         ePrefs.edit().putInt(KEY_CATEGORY_COLOR_PREFIX + category, color).commit()
+        SponsorBlockState.refreshColors()
     }
 
     fun resetColor(category: String) {
         ePrefs.edit().remove(KEY_CATEGORY_COLOR_PREFIX + category).commit()
+        SponsorBlockState.refreshColors()
     }
 
     fun setShowToast(value: Boolean) {

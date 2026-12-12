@@ -8,6 +8,7 @@ import me.custom.biliextras.sponsorblock.SponsorBlockController
 import me.custom.biliextras.sponsorblock.SponsorBlockApi
 import me.custom.biliextras.sponsorblock.SponsorBlockCache
 import me.custom.biliextras.sponsorblock.SponsorBlockCategory
+import me.custom.biliextras.sponsorblock.SponsorBlockOnceSkips
 import me.custom.biliextras.sponsorblock.SponsorBlockPrefs
 import me.custom.biliextras.sponsorblock.SponsorBlockState
 import me.custom.biliextras.sponsorblock.SponsorSegment
@@ -62,6 +63,8 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
     private var allowInsideSegmentOnce = false
     private var lastSkipAtMs = 0L
     private val skippedSegmentUntilMs = ConcurrentHashMap<String, Long>()
+    private val onceSkips = SponsorBlockOnceSkips()
+    private val automaticSeek = ThreadLocal<Boolean>()
     private var playerCoreHooked = false
     private var progressObserver: Any? = null
     private var progressObserverService: Any? = null
@@ -462,12 +465,19 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
             }
         }
         serviceClass.hookAllMethods("seekTo") { chain ->
+            if (automaticSeek.get() == true) return@hookAllMethods chain.proceed()
             captureHook(chain.thisObject)
             val targetMs = (chain.args.firstOrNull() as? Number)?.toLong()
-            chain.proceed()
+            val video = currentVideo
+            val result = chain.proceed()
             targetMs?.let { ms ->
-                handler.post { prepareSkipStateForPosition(ms, fromUserSeek = true) }
+                handler.post {
+                    if (video != null && currentVideo?.sameVideo(video) == true) {
+                        prepareSkipStateForPosition(ms, fromUserSeek = true)
+                    }
+                }
             }
+            result
         }
     }
 
@@ -492,7 +502,7 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
         currentSegments.forEach { segment ->
             val startMs = segment.startMs
             val endMs = segment.endMs
-            val key = segment.uuid.ifBlank { "${segment.category}:${segment.start}:${segment.end}" }
+            val key = segment.skipKey
             if (positionMs < endMs - CLEAR_PAST_TOLERANCE_MS) {
                 skippedSegmentUntilMs.remove(key)
                 reset = true
@@ -701,6 +711,7 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
             }
             return
         }
+        onceSkips.bind(video.bvid, video.cid)
         currentVideo = video
         currentSegments = emptyList()
         resetSkipThrottle()
@@ -810,8 +821,10 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
     }
 
     private fun checkAndSkip(positionMs: Long, durationMs: Long?) {
-        if (!SponsorBlockPrefs.enabled) return
+        if (!SponsorBlockPrefs.enabled || automaticSeek.get() == true) return
         if (!ensureStorySegmentBinding()) return
+        val video = currentVideo ?: return
+        val once = onceSkips.current(video.bvid, video.cid) ?: return
         prepareSkipStateForPosition(positionMs)
         if (currentSegments.isNotEmpty()) {
             SponsorBlockState.updatePlaybackPosition(positionMs)
@@ -829,7 +842,8 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
             val startMs = it.startMs
             val endMs = it.endMs
             if (positionMs >= endMs - CLEAR_PAST_TOLERANCE_MS) return@firstOrNull false
-            val key = it.uuid.ifBlank { "${it.category}:${it.start}:${it.end}" }
+            val key = it.skipKey
+            if (mode == SponsorBlockCategory.SkipMode.Once && once.contains(key)) return@firstOrNull false
             val cooldownUntil = skippedSegmentUntilMs[key] ?: 0L
             if (cooldownUntil > now) {
                 if (positionMs < startMs - CLEAR_PAST_TOLERANCE_MS) {
@@ -841,7 +855,7 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
             (positionMs <= startMs && startMs <= positionMs + SKIP_LOOKAHEAD_MS) ||
                 (allowInsideSegmentOnce && positionMs in startMs until endMs)
         } ?: return
-        val key = segment.uuid.ifBlank { "${segment.category}:${segment.start}:${segment.end}" }
+        val key = segment.skipKey
         allowInsideSegmentOnce = false
         val service = resolvePlayerCoreService() ?: return
         val startMs = segment.startMs
@@ -851,9 +865,17 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
         }
         Log.trace { "SponsorBlock: hit segment key=$key, position=${positionMs}ms, " +
                 "range=${startMs}-${endMs}ms, service=${service.javaClass.name}#${System.identityHashCode(service)}" }
-        lastSkipAtMs = now
-        skippedSegmentUntilMs[key] = now + cooldownForSegment(segment, resolvedDuration)
-        seekTo(service, segment, resolvedDuration)
+        if (currentVideo?.sameVideo(video) != true) return
+        val seek = { seekTo(service, segment, resolvedDuration, automatic = true) }
+        val skipped = if (SponsorBlockPrefs.modeOf(segment.category) == SponsorBlockCategory.SkipMode.Once) {
+            once.skip(key, seek)
+        } else {
+            seek()
+        }
+        if (skipped && currentVideo?.sameVideo(video) == true) {
+            lastSkipAtMs = now
+            skippedSegmentUntilMs[key] = now + cooldownForSegment(segment, resolvedDuration)
+        }
     }
 
     private fun cooldownForSegment(segment: SponsorSegment, durationMs: Long?): Long {
@@ -906,8 +928,10 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
         }
     }
 
-    private fun seekTo(service: Any, segment: SponsorSegment, knownDurationMs: Long? = null) {
-        val methods = instance.playerCoreMethods ?: return
+    private fun seekTo(
+        service: Any, segment: SponsorSegment, knownDurationMs: Long? = null, automatic: Boolean = false,
+    ): Boolean {
+        val methods = instance.playerCoreMethods ?: return false
         val startMs = segment.startMs
         val endMs = segment.endMs
         val segmentLenMs = (endMs - startMs).coerceAtLeast(0L)
@@ -915,10 +939,10 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
             positions["getRealDuration"] ?: positions["getDuration"]
         }?.takeIf { it > 0L }
         val beforeMs = readPositionMs(service, methods)
-        if (beforeMs != null && beforeMs >= endMs - CLEAR_PAST_TOLERANCE_MS) return
+        if (beforeMs != null && beforeMs >= endMs - CLEAR_PAST_TOLERANCE_MS) return false
         val isTail = durationMs != null && endMs >= durationMs - TAIL_SEGMENT_MARGIN_MS
         if (isTail && durationMs != null && beforeMs != null && beforeMs >= durationMs - 1200L) {
-            return
+            return false
         }
         val extraPad = when {
             startMs <= START_SEGMENT_MARGIN_MS && segmentLenMs < 3000L -> SHORT_SEGMENT_EXTRA_PAD_MS
@@ -936,9 +960,15 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
         if (beforeMs != null) {
             targetMs = targetMs.coerceAtLeast((beforeMs + 200L).toInt())
         }
-        if (beforeMs != null && targetMs <= beforeMs + 150) return
+        if (beforeMs != null && targetMs <= beforeMs + 150) return false
         val accurate = methods.seekTo.parameterCount == 2
-        invokeSeek(methods.seekTo, service, targetMs, accurate).onSuccess {
+        if (automatic) automaticSeek.set(true)
+        val result = try {
+            invokeSeek(methods.seekTo, service, targetMs, accurate)
+        } finally {
+            if (automatic) automaticSeek.remove()
+        }
+        result.onSuccess {
             SponsorBlockPrefs.addStats(((targetMs.toLong() - (beforeMs ?: targetMs.toLong())) / 1000L).coerceAtLeast(0L))
             Log.trace { "SponsorBlock: seek ok target=$targetMs end=$endMs accurate=$accurate before=$beforeMs" }
             if (SponsorBlockPrefs.showToast) {
@@ -954,6 +984,7 @@ class SponsorBlockHook(classLoader: ClassLoader) : BaseHook(classLoader) {
                     "target=$targetMs, before=$beforeMs, error=${it.javaClass.name}: ${it.message}" }
             Log.e(it)
         }
+        return result.isSuccess
     }
 
     private fun readPositionMs(service: Any, methods: me.custom.biliextras.BiliPackageLite.PlayerCoreMethods): Long? {
